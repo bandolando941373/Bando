@@ -1,0 +1,6 @@
+{
+  "name": "CueSight",
+  "description": "Screen overlay for pool games with auto or manual table sizing, auto or manual cue ball detection, extended aim lines, cushion shots, and quick lock control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

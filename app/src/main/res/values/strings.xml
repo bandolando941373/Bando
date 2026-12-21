@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">CueSight</string>
+    <string name="settings_title">Overlay Calibration</string>
+    <string name="close">Close</string>
+    <string name="launch_overlay">Start Overlay</string>
+    <string name="stop_overlay">Stop Overlay</string>
+    <string name="lock_overlay">Lock Overlay</string>
+    <string name="unlock_overlay">Unlock Overlay</string>
+    <string name="accessibility_service_label">CueSight Auto-Shoot</string>
+    <string name="accessibility_service_description">Dispatches calculated aiming and power pull gestures when triggered from the CueSight overlay.</string>
+</resources>
