@@ -4,8 +4,10 @@ import com.example.model.AppPreferences
 import com.example.model.AutoShootMode
 import com.example.model.BallInHandPlacement
 import com.example.model.NormalizedRect
+import com.example.model.PowerCalibrationCurve
 import com.example.model.TableCorners
 import com.example.model.TableGeometry
+import com.example.model.TableHomography
 import com.example.model.Vec2
 import com.example.model.VisionFrameResult
 import com.example.physics.TrajectorySolver
@@ -59,23 +61,15 @@ object ShotGesturePlanner {
         screenWidthPx: Int,
         screenHeightPx: Int,
         geometry: TableGeometry,
+        corners: TableCorners? = geometry.corners,
     ): Vec2 {
-        val left = bounds.left * screenWidthPx
-        val top = bounds.top * screenHeightPx
-        val tw = (bounds.width * screenWidthPx).coerceAtLeast(1f)
-        val th = (bounds.height * screenHeightPx).coerceAtLeast(1f)
-        val vertical = th > tw * 1.12f
-        return if (vertical) {
-            Vec2(
-                x = left + (point.y / geometry.height) * tw,
-                y = top + (point.x / geometry.width) * th,
-            )
-        } else {
-            Vec2(
-                x = left + (point.x / geometry.width) * tw,
-                y = top + (point.y / geometry.height) * th,
-            )
-        }
+        val homography = TableHomography.fromCorners(
+            corners = corners ?: TableCorners.fromRect(bounds),
+            displayWidthPx = screenWidthPx,
+            displayHeightPx = screenHeightPx,
+            geometry = geometry,
+        )
+        return homography.tableToScreen(point)
     }
 
     fun tableAngleToScreenAngle(
@@ -85,12 +79,15 @@ object ShotGesturePlanner {
         screenWidthPx: Int,
         screenHeightPx: Int,
         geometry: TableGeometry,
+        corners: TableCorners? = geometry.corners,
     ): Float {
-        val p0 = tableToScreenPoint(cueTable, bounds, screenWidthPx, screenHeightPx, geometry)
-        val ahead = cueTable + Vec2(cos(tableAngleRad), sin(tableAngleRad)) * 0.25f
-        val p1 = tableToScreenPoint(ahead, bounds, screenWidthPx, screenHeightPx, geometry)
-        val d = p1 - p0
-        return atan2(d.y, d.x)
+        val homography = TableHomography.fromCorners(
+            corners = corners ?: TableCorners.fromRect(bounds),
+            displayWidthPx = screenWidthPx,
+            displayHeightPx = screenHeightPx,
+            geometry = geometry,
+        )
+        return homography.tableAngleToScreenAngle(cueTable, tableAngleRad, stepUnits = 0.25f)
     }
 
     fun buildPowerBarRect(
@@ -148,6 +145,7 @@ object ShotGesturePlanner {
         powerBarTopYNorm: Float = 0.25f,
         powerBarBottomYNorm: Float = 0.74f,
         explicitSolution: com.example.model.ShotSolution? = null,
+        powerCurve: PowerCalibrationCurve? = null,
     ): ShotGesturePlan? {
         if (screenWidthPx < 100 || screenHeightPx < 100) return null
 
@@ -161,6 +159,7 @@ object ShotGesturePlanner {
         val basePower: Int
         val needsAlign: Boolean
         val shotLabel: String
+        val estTravelUnits: Float
 
         if (!preferSolvedBest &&
             explicitSolution == null &&
@@ -175,6 +174,8 @@ object ShotGesturePlanner {
             // Already aligned only if live game aim line is actively tracking that pocketed shot
             needsAlign = alignBeforeShoot && !result.isAimLineTracked
             shotLabel = "Pocket ${activeRay.targetPocket.label}"
+            estTravelUnits = (targetTable - cueTable).length() +
+                (activeRay.targetPocket.position - targetTable).length()
         } else if (activeSol != null && activeSol.cuePath.size >= 2) {
             val freshCue = result.balls.firstOrNull { it.kind == com.example.model.BallKind.CUE }?.position
             cueTable = if (explicitSolution != null && freshCue != null) freshCue else activeSol.cuePath.first()
@@ -187,16 +188,20 @@ object ShotGesturePlanner {
             basePower = activeSol.recommendedPowerPercent
             needsAlign = alignBeforeShoot || preferSolvedBest
             shotLabel = "${activeSol.shotType.displayLabel} · #${activeSol.targetBall.label} (${activeSol.potProbabilityPercent}%)"
+            estTravelUnits = (activeSol.ghostBall - cueTable).length() +
+                (activeSol.pocket.position - activeSol.targetBall.position).length()
         } else {
             return null
         }
 
+        val activeCorners = result.tableCorners ?: result.geometry.corners
         val cuePx = tableToScreenPoint(
             cueTable,
             result.tableBounds,
             screenWidthPx,
             screenHeightPx,
             result.geometry,
+            corners = activeCorners,
         )
         val targetPx = tableToScreenPoint(
             targetTable,
@@ -204,6 +209,7 @@ object ShotGesturePlanner {
             screenWidthPx,
             screenHeightPx,
             result.geometry,
+            corners = activeCorners,
         )
 
         val delta = targetPx - cuePx
@@ -214,7 +220,8 @@ object ShotGesturePlanner {
         val targetTableAngleRad = atan2(targetTable.y - cueTable.y, targetTable.x - cueTable.x)
         val targetScreenAngleRad = atan2(delta.y, delta.x)
 
-        val scaledPower = (basePower * powerScale.coerceIn(0.6f, 1.4f))
+        val calibratedPower = powerCurve?.adjustPowerPercent(basePower, estTravelUnits) ?: basePower
+        val scaledPower = (calibratedPower * powerScale.coerceIn(0.6f, 1.4f))
             .roundToInt()
             .coerceIn(16, 100)
 
@@ -517,14 +524,15 @@ object ShotGesturePlanner {
         screenHeightPx: Int,
         geometry: TableGeometry,
         pillAvoidRectNorm: NormalizedRect? = null,
+        corners: TableCorners? = geometry.corners,
     ): BallInHandMovePlan? {
         if (screenWidthPx < 100 || screenHeightPx < 100) return null
         val margin = 26f
         val maxW = (screenWidthPx - margin).coerceAtLeast(margin + 10f)
         val maxH = (screenHeightPx - margin).coerceAtLeast(margin + 10f)
 
-        val rawStart = tableToScreenPoint(currentCueTable, bounds, screenWidthPx, screenHeightPx, geometry)
-        val rawEnd = tableToScreenPoint(placement.cuePosition, bounds, screenWidthPx, screenHeightPx, geometry)
+        val rawStart = tableToScreenPoint(currentCueTable, bounds, screenWidthPx, screenHeightPx, geometry, corners)
+        val rawEnd = tableToScreenPoint(placement.cuePosition, bounds, screenWidthPx, screenHeightPx, geometry, corners)
 
         val safeStart = avoidPill(
             Vec2(rawStart.x.coerceIn(margin, maxW), rawStart.y.coerceIn(margin, maxH)),

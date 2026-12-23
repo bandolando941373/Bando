@@ -93,7 +93,9 @@ class CalibrationPersistenceTest {
         assertFalse(restored2.isCalibrationLocked)
         assertEquals(AutoShootMode.POWER_BAR_RIGHT, restored2.autoShootMode)
         assertEquals(0.85f, restored2.autoShootPowerScale, 0.0001f)
-        assertTrue(restored2.respectTurnDetection)
+        assertFalse(restored2.respectTurnDetection)
+        assertFalse(restored2.matchPreExistingLine)
+        assertEquals(12, restored2.minAutoShootProbPercent)
         assertTrue(restored2.autoHandleBallInHand)
     }
 

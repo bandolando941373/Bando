@@ -18,11 +18,13 @@ import com.example.model.BallInHandState
 import com.example.model.BallKind
 import com.example.model.CameraFeedbackTelemetry
 import com.example.model.CushionRayTrace
+import com.example.model.PocketSource
 import com.example.model.PoolBall
 import com.example.model.ShotSolution
 import com.example.model.ShotType
 import com.example.model.TableCorners
 import com.example.model.TableGeometry
+import com.example.model.TableHomography
 import com.example.model.Vec2
 import com.example.model.VisionFrameResult
 import com.example.nativebridge.NativeBridge
@@ -78,6 +80,27 @@ class ImGuiTextureOverlayView(context: Context) : TextureView(context), TextureV
     private var isLocked = false
     private var needsRecalibration = false
     private var telemetry = CameraFeedbackTelemetry()
+    private var activeHomography: TableHomography? = null
+    private var activeOffX = 0f
+    private var activeOffY = 0f
+
+    private val pocketDetectedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2.0f)
+        color = Color.argb(210, 28, 232, 181)
+    }
+    private val pocketDefaultPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.8f)
+        pathEffect = DashPathEffect(floatArrayOf(dp(4f), dp(3.5f)), 0f)
+        color = Color.argb(200, 255, 196, 64)
+    }
+    private val cueUncertainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.8f)
+        pathEffect = DashPathEffect(floatArrayOf(dp(3.5f), dp(3f)), 0f)
+        color = Color.argb(220, 255, 196, 64)
+    }
 
     private val cornerHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -390,8 +413,23 @@ class ImGuiTextureOverlayView(context: Context) : TextureView(context), TextureV
         }
 
         // 2. Outer L-bracket table corner marks (offset slightly outward to avoid poisoning edge detection)
-        val effectiveCorners = if (res.isManualTable && corners != null) corners!! else TableCorners.fromRect(b)
+        val effectiveCorners = res.tableCorners ?: (if (res.isManualTable && corners != null) corners!! else TableCorners.fromRect(b))
+        activeOffX = offX
+        activeOffY = offY
+        activeHomography = TableHomography.fromCorners(
+            corners = effectiveCorners,
+            displayWidthPx = dw.toInt().coerceAtLeast(1),
+            displayHeightPx = dh.toInt().coerceAtLeast(1),
+            geometry = geom,
+        )
         drawTableCornerMarks(canvas, effectiveCorners, dw, dh, offX, offY, shortSide)
+
+        // 2b. Pocket markers: solid emerald = detected, dashed amber = fallback default
+        for (pocket in geom.pockets()) {
+            val pPt = toScreenPoint(pocket.position, left, top, tw, th, geom)
+            val paint = if (pocket.source == PocketSource.DETECTED) pocketDetectedPaint else pocketDefaultPaint
+            canvas.drawCircle(pPt.x, pPt.y, ballPx * 1.48f, paint)
+        }
 
         val activeRay = res.activeCushionRay
         val activeSol = res.solutions.getOrNull(selectedIndex) ?: res.solutions.firstOrNull()
@@ -400,6 +438,12 @@ class ImGuiTextureOverlayView(context: Context) : TextureView(context), TextureV
 
         // 3. Offset corner brackets around tracked balls (20 ms lead projection; active target 1.6x thicker)
         drawOffsetBallBrackets(canvas, res, activeTargetId, left, top, tw, th, geom, ballPx)
+        if (res.cueUncertain) {
+            res.balls.firstOrNull { it.kind == BallKind.CUE }?.let { cue ->
+                val cPt = toScreenPoint(cue.position, left, top, tw, th, geom)
+                canvas.drawCircle(cPt.x, cPt.y, ballPx * 1.72f, cueUncertainPaint)
+            }
+        }
 
         val cueBall = res.balls.firstOrNull { it.kind == BallKind.CUE }
         val aimOriginTable = bihPlacement?.cuePosition ?: cueBall?.let { leadProject(it, geom) }
@@ -789,6 +833,11 @@ class ImGuiTextureOverlayView(context: Context) : TextureView(context), TextureV
         th: Float,
         geom: TableGeometry,
     ): PointF {
+        val h = activeHomography
+        if (h != null) {
+            val px = h.tableToScreen(v)
+            return PointF(px.x - activeOffX, px.y - activeOffY)
+        }
         val vertical = th > tw * 1.12f
         return if (vertical) {
             PointF(left + (v.y / geom.height) * tw, top + (v.x / geom.width) * th)

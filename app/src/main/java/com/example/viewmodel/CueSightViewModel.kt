@@ -11,7 +11,10 @@ import com.example.model.AutoShootMode
 import com.example.model.FeltPreset
 import com.example.model.FollowMode
 import com.example.model.NormalizedRect
+import com.example.model.OperatingMode
 import com.example.model.OverlayRenderMode
+import com.example.model.PowerCalibrationCurve
+import com.example.model.SettingsPreset
 import com.example.model.TableCorners
 import com.example.model.TouchBackend
 import com.example.model.Vec2
@@ -225,5 +228,29 @@ class CueSightViewModel(application: Application) : AndroidViewModel(application
 
     fun setMinAutoShootProbPercent(percent: Int) {
         viewModelScope.launch { settingsRepo.setMinAutoShootProbPercent(percent) }
+    }
+
+    fun applyPreset(preset: SettingsPreset) {
+        viewModelScope.launch { settingsRepo.applyPreset(preset) }
+    }
+
+    fun resetToRecommended() {
+        viewModelScope.launch { settingsRepo.resetToRecommended() }
+    }
+
+    fun setSetupCompleted(completed: Boolean) {
+        viewModelScope.launch { settingsRepo.setSetupCompleted(completed) }
+    }
+
+    fun setOperatingMode(mode: OperatingMode) {
+        viewModelScope.launch { settingsRepo.setOperatingMode(mode) }
+    }
+
+    fun setShowGateChecklistOverlay(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setShowGateChecklistOverlay(enabled) }
+    }
+
+    fun savePowerCurve(curve: PowerCalibrationCurve?) {
+        viewModelScope.launch { settingsRepo.savePowerCurve(curve) }
     }
 }

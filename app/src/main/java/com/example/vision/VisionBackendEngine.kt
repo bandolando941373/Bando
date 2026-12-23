@@ -8,6 +8,7 @@ import com.example.model.BallGroup
 import com.example.model.FeltPreset
 import com.example.model.NormalizedRect
 import com.example.model.SpinConfig
+import com.example.model.TableCorners
 import com.example.model.VisionBackend
 import com.example.model.VisionFrameResult
 import com.example.nativebridge.NativeBridge
@@ -120,6 +121,8 @@ object VisionBackendEngine {
         previousAimAngleRad: Float?,
         probeTableDrift: Boolean,
         targetGroup: BallGroup,
+        tableCorners: TableCorners? = null,
+        radiusEstimator: BallRadiusEstimator? = null,
     ): VisionFrameResult {
         // Always executes our zero-model HSV Color Matcher pipeline when NCNN/LiteRT native binaries are absent.
         return PoolVisionAnalyzer.analyzeBitmap(
@@ -137,6 +140,8 @@ object VisionBackendEngine {
             previousAimAngleRad = previousAimAngleRad,
             probeTableDrift = probeTableDrift,
             targetGroup = targetGroup,
+            tableCorners = tableCorners,
+            radiusEstimator = radiusEstimator,
         )
     }
 

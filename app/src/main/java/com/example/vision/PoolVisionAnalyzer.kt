@@ -8,9 +8,12 @@ import com.example.model.BallKind
 import com.example.model.FeltPreset
 import com.example.model.NormalizedRect
 import com.example.model.Pocket
+import com.example.model.PocketSource
 import com.example.model.PoolBall
 import com.example.model.SpinConfig
+import com.example.model.TableCorners
 import com.example.model.TableGeometry
+import com.example.model.TableHomography
 import com.example.model.TableSpec
 import com.example.model.TurnOwner
 import com.example.model.Vec2
@@ -64,6 +67,8 @@ object PoolVisionAnalyzer {
         previousAimAngleRad: Float? = null,
         probeTableDrift: Boolean = false,
         targetGroup: BallGroup = BallGroup.OPEN,
+        tableCorners: TableCorners? = null,
+        radiusEstimator: BallRadiusEstimator? = null,
     ): VisionFrameResult {
         if (bitmap.width <= 0 || bitmap.height <= 0) {
             return VisionFrameResult(
@@ -79,6 +84,7 @@ object PoolVisionAnalyzer {
                 frameWidth = 1,
                 frameHeight = 1,
                 playerGroup = targetGroup,
+                tableCorners = tableCorners,
             )
         }
 
@@ -106,15 +112,58 @@ object PoolVisionAnalyzer {
             includeCombos = includeCombos,
             matchPreExistingLine = matchPreExistingLine,
             spin = spin,
-            overrideBounds = customBounds,
+            overrideBounds = customBounds ?: tableCorners?.toNormalizedRect(),
             manualCuePosition = manualCuePosition,
             manualAimAngleRad = manualAimAngleRad,
             excludedRect = excludedRect,
             previousAimAngleRad = previousAimAngleRad,
             probeTableDrift = probeTableDrift,
             targetGroup = targetGroup,
+            tableCorners = tableCorners,
+            radiusEstimator = radiusEstimator,
         )
     }
+
+    /** Public pixel-buffer entry point usable directly in JVM replay unit tests without Bitmap. */
+    fun analyzeFramePixels(
+        fullPixels: IntArray,
+        frameWidth: Int,
+        frameHeight: Int,
+        feltPreset: FeltPreset = FeltPreset.AUTO,
+        sensitivity: Float = 0.65f,
+        includeCushions: Boolean = true,
+        includeCombos: Boolean = true,
+        matchPreExistingLine: Boolean = false,
+        spin: SpinConfig = SpinConfig(),
+        overrideBounds: NormalizedRect? = null,
+        manualCuePosition: Vec2? = null,
+        manualAimAngleRad: Float? = null,
+        excludedRect: NormalizedRect? = null,
+        previousAimAngleRad: Float? = null,
+        probeTableDrift: Boolean = false,
+        targetGroup: BallGroup = BallGroup.OPEN,
+        tableCorners: TableCorners? = null,
+        radiusEstimator: BallRadiusEstimator? = null,
+    ): VisionFrameResult = analyzePixels(
+        fullPixels = fullPixels,
+        frameWidth = frameWidth,
+        frameHeight = frameHeight,
+        feltPreset = feltPreset,
+        sensitivity = sensitivity,
+        includeCushions = includeCushions,
+        includeCombos = includeCombos,
+        matchPreExistingLine = matchPreExistingLine,
+        spin = spin,
+        overrideBounds = overrideBounds ?: tableCorners?.toNormalizedRect(),
+        manualCuePosition = manualCuePosition,
+        manualAimAngleRad = manualAimAngleRad,
+        excludedRect = excludedRect,
+        previousAimAngleRad = previousAimAngleRad,
+        probeTableDrift = probeTableDrift,
+        targetGroup = targetGroup,
+        tableCorners = tableCorners,
+        radiusEstimator = radiusEstimator,
+    )
 
     private fun computeGridDims(frameWidth: Int, frameHeight: Int): Pair<Int, Int> {
         val longTarget = 320
@@ -144,6 +193,8 @@ object PoolVisionAnalyzer {
         previousAimAngleRad: Float?,
         probeTableDrift: Boolean,
         targetGroup: BallGroup,
+        tableCorners: TableCorners? = null,
+        radiusEstimator: BallRadiusEstimator? = null,
     ): VisionFrameResult {
         val startNs = System.nanoTime()
         val (gridW, gridH) = computeGridDims(frameWidth, frameHeight)
@@ -172,7 +223,7 @@ object PoolVisionAnalyzer {
                 val c = fullPixels[srcRow + sx]
                 val i = dstRow + gx
                 rgbGrid[i] = c
-                AndroidColor.RGBToHSV(
+                rgbToHsvPure(
                     (c ushr 16) and 0xFF,
                     (c ushr 8) and 0xFF,
                     c and 0xFF,
@@ -265,16 +316,21 @@ object PoolVisionAnalyzer {
             }
         }
 
-        val boundsPixelW = detectedBounds.width * frameWidth
-        val boundsPixelH = detectedBounds.height * frameHeight
-        val isVerticalTable = boundsPixelH > boundsPixelW * 1.12f
-        val shortSidePx = min(boundsPixelW, boundsPixelH).coerceAtLeast(1f)
+        val activeCorners = tableCorners ?: TableCorners.fromRect(detectedBounds)
         val baseGeometry = TableGeometry.fromScreenBounds(
             bounds = detectedBounds,
             displayWidthPx = frameWidth,
             displayHeightPx = frameHeight,
-            ballRadius = TableSpec.BALL_RADIUS,
+            ballRadius = radiusEstimator?.currentRadius() ?: TableSpec.BALL_RADIUS,
+            corners = activeCorners,
+            radiusMeasured = radiusEstimator?.isMeasured == true,
+            radiusSampleCount = radiusEstimator?.sampleCount ?: 0,
         )
+        val homography = baseGeometry.homographyFor(detectedBounds, frameWidth, frameHeight)
+        val isVerticalTable = homography.isVertical
+        val boundsPixelW = detectedBounds.width * frameWidth
+        val boundsPixelH = detectedBounds.height * frameHeight
+        val shortSidePx = min(boundsPixelW, boundsPixelH).coerceAtLeast(1f)
 
         val xStart = (detectedBounds.left * gridW).toInt().coerceIn(1, gridW - 2)
         val xEnd = (detectedBounds.right * gridW).toInt().coerceIn(xStart + 4, gridW - 1)
@@ -343,6 +399,7 @@ object PoolVisionAnalyzer {
             geometry = baseGeometry,
             sensitivity = sensitivity,
             isVerticalTable = isVerticalTable,
+            homography = homography,
         )
         var rawClusters = if (erodedClusters.size >= 2) {
             erodedClusters
@@ -363,11 +420,14 @@ object PoolVisionAnalyzer {
                 geometry = baseGeometry,
                 sensitivity = sensitivity,
                 isVerticalTable = isVerticalTable,
+                homography = homography,
             )
         }
 
         // Pick & verify the solid white cue ball on full pixels so hollow ghost circles never steal cue identity
-        var measuredRadiusUnit = baseGeometry.ballRadius
+        var measuredRadiusPx: Float? = null
+        var measuredRadiusUnit = radiusEstimator?.currentRadius() ?: baseGeometry.ballRadius
+        var radiusMeasuredThisSession = radiusEstimator?.isMeasured == true
         var verifiedCueCluster: RawCluster? = null
         var refinedCuePos: Vec2? = clampedManualCue
 
@@ -384,6 +444,7 @@ object PoolVisionAnalyzer {
                         bounds = detectedBounds,
                         geom = baseGeometry,
                         isVerticalTable = isVerticalTable,
+                        homography = homography,
                     )
                 } else {
                     CueCoreMeasurement(cluster.position, null, cluster.confidence)
@@ -410,7 +471,15 @@ object PoolVisionAnalyzer {
                     verifiedCueCluster = cluster
                     refinedCuePos = core.position
                     core.radiusPx?.let { rPx ->
-                        measuredRadiusUnit = (rPx / shortSidePx).coerceIn(0.024f, 0.046f)
+                        measuredRadiusPx = rPx
+                        val cueScreenPx = homography.tableToScreen(core.position)
+                        val tableR = homography.pixelRadiusToTableRadius(cueScreenPx, rPx)
+                        measuredRadiusUnit = if (radiusEstimator != null) {
+                            radiusEstimator.addSample(tableR)
+                        } else {
+                            tableR.coerceIn(0.018f, 0.055f)
+                        }
+                        radiusMeasuredThisSession = true
                     }
                 }
             }
@@ -433,6 +502,7 @@ object PoolVisionAnalyzer {
                     geom = baseGeometry,
                     isVerticalTable = isVerticalTable,
                     excludedRect = excludedRect,
+                    homography = homography,
                 )
                 if (fallback != null) {
                     val synth = RawCluster(
@@ -449,13 +519,25 @@ object PoolVisionAnalyzer {
                         (it.position - fallback.position).length() >= baseGeometry.ballRadius * 1.4f
                     }
                     fallback.radiusPx?.let { rPx ->
-                        measuredRadiusUnit = (rPx / shortSidePx).coerceIn(0.024f, 0.046f)
+                        measuredRadiusPx = rPx
+                        val cueScreenPx = homography.tableToScreen(fallback.position)
+                        val tableR = homography.pixelRadiusToTableRadius(cueScreenPx, rPx)
+                        measuredRadiusUnit = if (radiusEstimator != null) {
+                            radiusEstimator.addSample(tableR)
+                        } else {
+                            tableR.coerceIn(0.018f, 0.055f)
+                        }
+                        radiusMeasuredThisSession = true
                     }
                 }
             }
         }
 
-        val baseWithRadius = baseGeometry.copy(ballRadius = measuredRadiusUnit)
+        val baseWithRadius = baseGeometry.copy(
+            ballRadius = measuredRadiusUnit.coerceIn(0.018f, 0.055f),
+            radiusMeasured = radiusMeasuredThisSession,
+            radiusSampleCount = radiusEstimator?.sampleCount ?: if (radiusMeasuredThisSession) 1 else 0,
+        )
         val detectedPockets = if (frameWidth >= 80 && frameHeight >= 80 && (overrideBounds != null || componentLocked)) {
             detectTablePockets(
                 pixels = fullPixels,
@@ -464,6 +546,7 @@ object PoolVisionAnalyzer {
                 bounds = detectedBounds,
                 geom = baseWithRadius,
                 isVerticalTable = isVerticalTable,
+                homography = homography,
             )
         } else {
             null
@@ -482,6 +565,7 @@ object PoolVisionAnalyzer {
             bounds = detectedBounds,
             isVerticalTable = isVerticalTable,
             isFeltColor = ::isFeltColor,
+            homography = homography,
         )
 
         val cueBall = detectedBalls.firstOrNull { it.kind == BallKind.CUE }
@@ -504,6 +588,7 @@ object PoolVisionAnalyzer {
                 isVerticalTable = isVerticalTable,
                 feltAvgVal = autoAvgVal,
                 previousAimAngleRad = previousAimAngleRad,
+                homography = homography,
             )
         } else {
             null
@@ -544,6 +629,7 @@ object PoolVisionAnalyzer {
                 geom = finalGeometry,
                 isVerticalTable = isVerticalTable,
                 aimAngleRad = effectiveAimAngle,
+                homography = homography,
             )
         } else {
             false
@@ -604,6 +690,9 @@ object PoolVisionAnalyzer {
             hudTurnConfidence = hudTurnConfidence,
             playerGroup = targetGroup,
             ballInHandHint = ballInHandHint,
+            measuredRadiusPx = measuredRadiusPx,
+            measuredRadiusTableUnits = if (radiusMeasuredThisSession) measuredRadiusUnit else null,
+            tableCorners = activeCorners,
         )
     }
 
@@ -628,7 +717,7 @@ object PoolVisionAnalyzer {
 
         fun samplePixelFelt(x: Int, y: Int): Boolean {
             val c = pixels[y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)]
-            AndroidColor.RGBToHSV((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
+            rgbToHsvPure((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
             return isFeltColor(hsv[0], hsv[1], hsv[2])
         }
 
@@ -706,6 +795,7 @@ object PoolVisionAnalyzer {
         bounds: NormalizedRect,
         geom: TableGeometry,
         isVerticalTable: Boolean,
+        homography: TableHomography,
     ): List<Pocket> {
         val bLeft = bounds.left * frameWidth
         val bTop = bounds.top * frameHeight
@@ -717,7 +807,7 @@ object PoolVisionAnalyzer {
         val hsv = FloatArray(3)
 
         return defaults.map { pocket ->
-            val nomPx = toBitmapPoint(pocket.position, bLeft, bTop, bw, bh, geom.width, geom.height, isVerticalTable)
+            val nomPx = homography.tableToScreen(pocket.position)
             val cx = nomPx.x.toInt()
             val cy = nomPx.y.toInt()
             val x0 = (cx - searchR).coerceIn(1, frameWidth - 2)
@@ -736,7 +826,7 @@ object PoolVisionAnalyzer {
                     val dSq = (px - cx) * (px - cx) + (py - cy) * (py - cy)
                     if (dSq > searchR * searchR) continue
                     val c = pixels[rowOff + px]
-                    AndroidColor.RGBToHSV((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
+                    rgbToHsvPure((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
                     if (hsv[2] <= 0.22f && hsv[1] <= 0.42f) {
                         val w = (0.25 - hsv[2]).coerceAtLeast(0.02)
                         weightSum += w
@@ -750,18 +840,23 @@ object PoolVisionAnalyzer {
             if (darkCount >= 12 && weightSum > 0.0) {
                 val rx = (sx / weightSum).toFloat()
                 val ry = (sy / weightSum).toFloat()
-                // Clamp close to table rail perimeter so UI chrome outside cushion never pulls pocket away
-                val nx = ((rx - bLeft) / max(1f, bw)).coerceIn(-0.04f, 1.04f)
-                val ny = ((ry - bTop) / max(1f, bh)).coerceIn(-0.04f, 1.04f)
-                val tx = if (isVerticalTable) ny * geom.width else nx * geom.width
-                val ty = if (isVerticalTable) nx * geom.height else ny * geom.height
+                val mapped = homography.screenToTable(Vec2(rx, ry))
                 val blended = Vec2(
-                    tx.coerceIn(pocket.position.x - geom.ballRadius * 1.1f, pocket.position.x + geom.ballRadius * 1.1f),
-                    ty.coerceIn(pocket.position.y - geom.ballRadius * 1.1f, pocket.position.y + geom.ballRadius * 1.1f),
+                    mapped.x.coerceIn(pocket.position.x - geom.ballRadius * 1.1f, pocket.position.x + geom.ballRadius * 1.1f),
+                    mapped.y.coerceIn(pocket.position.y - geom.ballRadius * 1.1f, pocket.position.y + geom.ballRadius * 1.1f),
                 )
-                pocket.copy(position = blended)
+                val circleArea = (PI * searchR * searchR).toFloat().coerceAtLeast(1f)
+                val conf = ((darkCount / (circleArea * 0.22f))).coerceIn(0.40f, 0.99f)
+                pocket.copy(
+                    position = blended,
+                    source = PocketSource.DETECTED,
+                    confidence = conf,
+                )
             } else {
-                pocket
+                pocket.copy(
+                    source = PocketSource.DEFAULT,
+                    confidence = 0f,
+                )
             }
         }
     }
@@ -778,15 +873,14 @@ object PoolVisionAnalyzer {
         bounds: NormalizedRect,
         geom: TableGeometry,
         isVerticalTable: Boolean,
+        homography: TableHomography,
     ): CueCoreMeasurement {
-        val bLeft = bounds.left * frameWidth
-        val bTop = bounds.top * frameHeight
         val bw = bounds.width * frameWidth
         val bh = bounds.height * frameHeight
         val shortSide = min(bw, bh)
         val estRadiusPx = (geom.ballRadius * shortSide).coerceIn(5f, 44f)
 
-        val coarsePx = toBitmapPoint(coarsePos, bLeft, bTop, bw, bh, geom.width, geom.height, isVerticalTable)
+        val coarsePx = homography.tableToScreen(coarsePos)
         val winR = (estRadiusPx * 1.9f).toInt().coerceAtLeast(7)
         val x0 = (coarsePx.x.toInt() - winR).coerceIn(1, frameWidth - 2)
         val x1 = (coarsePx.x.toInt() + winR).coerceIn(x0 + 1, frameWidth - 1)
@@ -802,7 +896,7 @@ object PoolVisionAnalyzer {
             val rowOff = (y0 + py) * frameWidth
             for (px in 0 until rw) {
                 val c = pixels[rowOff + (x0 + px)]
-                AndroidColor.RGBToHSV((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
+                rgbToHsvPure((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
                 val idx = py * rw + px
                 isWhite[idx] = hsv[2] >= 0.56f && hsv[1] <= 0.34f
                 isColored[idx] = hsv[1] >= 0.38f
@@ -881,15 +975,10 @@ object PoolVisionAnalyzer {
             }
         } else 0f
 
-        val refinedTablePos = bitmapPointToTable(
-            px = finalX,
-            py = finalY,
-            bLeft = bLeft,
-            bTop = bTop,
-            bw = bw,
-            bh = bh,
-            geom = geom,
-            isVerticalTable = isVerticalTable,
+        val rawTablePos = homography.screenToTable(Vec2(finalX, finalY))
+        val refinedTablePos = Vec2(
+            rawTablePos.x.coerceIn(geom.ballRadius, geom.width - geom.ballRadius),
+            rawTablePos.y.coerceIn(geom.ballRadius, geom.height - geom.ballRadius),
         )
         return CueCoreMeasurement(refinedTablePos, measuredRadius, fillFraction)
     }
@@ -911,6 +1000,7 @@ object PoolVisionAnalyzer {
         isVerticalTable: Boolean,
         feltAvgVal: Float,
         previousAimAngleRad: Float?,
+        homography: TableHomography,
     ): FittedPreExistingLine? {
         val bLeft = bounds.left * frameWidth
         val bTop = bounds.top * frameHeight
@@ -922,10 +1012,8 @@ object PoolVisionAnalyzer {
         val shortSide = min(bw, bh)
         val longSide = max(bw, bh)
         val ballRadiusPx = (geom.ballRadius * shortSide).coerceIn(5f, 44f)
-        val cuePx = toBitmapPoint(cuePos, bLeft, bTop, bw, bh, geom.width, geom.height, isVerticalTable)
-        val ballPxCenters = otherBalls.map {
-            toBitmapPoint(it.position, bLeft, bTop, bw, bh, geom.width, geom.height, isVerticalTable)
-        }
+        val cuePx = homography.tableToScreen(cuePos)
+        val ballPxCenters = otherBalls.map { homography.tableToScreen(it.position) }
 
         fun pixelLumaAndSat(x: Int, y: Int): Pair<Float, Float> {
             val cx = x.coerceIn(0, frameWidth - 1)
@@ -950,7 +1038,7 @@ object PoolVisionAnalyzer {
         val ballInnerStopSq = (ballRadiusPx * 1.05f) * (ballRadiusPx * 1.05f)
 
         val prevScreenAngle = previousAimAngleRad?.let {
-            tableAngleToScreenAngle(it, bw, bh, geom.width, geom.height, isVerticalTable)
+            homography.tableAngleToScreenAngle(cuePos, it)
         }
 
         val thinScores = FloatArray(360)
@@ -1125,7 +1213,8 @@ object PoolVisionAnalyzer {
         }
 
         if (xs.size < 4) {
-            val fallbackAngle = screenAngleToTableAngle(approxPhi, bw, bh, geom.width, geom.height, isVerticalTable)
+            val tEnd = homography.screenToTable(Vec2(cuePx.x + cos(approxPhi) * 32f, cuePx.y + sin(approxPhi) * 32f))
+            val fallbackAngle = atan2(tEnd.y - cuePos.y, tEnd.x - cuePos.x)
             val spanUnit = ((maxTrackedDistPx - ballRadiusPx * 0.15f).coerceAtLeast(0f) / shortSide)
             return FittedPreExistingLine(null, fallbackAngle, spanUnit)
         }
@@ -1169,22 +1258,36 @@ object PoolVisionAnalyzer {
             val t = relX * ux + relY * uy
             val projX = mx.toFloat() + ux * t
             val projY = my.toFloat() + uy * t
-            bitmapPointToTable(projX, projY, bLeft, bTop, bw, bh, geom, isVerticalTable)
+            val raw = homography.screenToTable(Vec2(projX, projY))
+            Vec2(raw.x.coerceIn(geom.ballRadius, geom.width - geom.ballRadius), raw.y.coerceIn(geom.ballRadius, geom.height - geom.ballRadius))
         } else {
             null
         }
 
-        val fittedScreenPhi = atan2(uy, ux)
-        val tableAimAngle = screenAngleToTableAngle(
-            screenPhi = fittedScreenPhi,
-            bw = bw,
-            bh = bh,
-            tableW = geom.width,
-            tableH = geom.height,
-            isVerticalTable = isVerticalTable,
-        )
+        val tStart = homography.screenToTable(cuePx)
+        val tAhead = homography.screenToTable(Vec2(cuePx.x + ux * 36f, cuePx.y + uy * 36f))
+        val tableAimAngle = atan2(tAhead.y - tStart.y, tAhead.x - tStart.x)
         val preLineSpanUnit = (maxTrackedDistPx - ballRadiusPx * 0.20f).coerceAtLeast(0f) / shortSide
         return FittedPreExistingLine(alignedCuePos, tableAimAngle, preLineSpanUnit)
+    }
+
+    /** Pure-Kotlin HSV converter so JVM replay tests run identically without Android framework stubs. */
+    private fun rgbToHsvPure(rInt: Int, gInt: Int, bInt: Int, out: FloatArray) {
+        val r = rInt / 255f
+        val g = gInt / 255f
+        val b = bInt / 255f
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        val delta = maxC - minC
+        val h = when {
+            delta < 1e-6f -> 0f
+            maxC == r -> 60f * (((g - b) / delta) % 6f)
+            maxC == g -> 60f * (((b - r) / delta) + 2f)
+            else -> 60f * (((r - g) / delta) + 4f)
+        }
+        out[0] = if (h < 0f) h + 360f else h
+        out[1] = if (maxC < 1e-6f) 0f else delta / maxC
+        out[2] = maxC
     }
 
     private fun toBitmapPoint(
@@ -1425,6 +1528,7 @@ object PoolVisionAnalyzer {
         geom: TableGeometry,
         isVerticalTable: Boolean,
         excludedRect: NormalizedRect?,
+        homography: TableHomography,
     ): CueCoreMeasurement? {
         val exLeft = excludedRect?.let { (it.left * gridW).toInt() } ?: -1
         val exRight = excludedRect?.let { (it.right * gridW).toInt() } ?: -1
@@ -1451,19 +1555,11 @@ object PoolVisionAnalyzer {
                 }
                 if (whiteNeighbors < 5) continue
 
-                val normX = ((x + 0.5f) / gridW - bounds.left) / bounds.width
-                val normY = ((y + 0.5f) / gridH - bounds.top) / bounds.height
-                val coarse = if (isVerticalTable) {
-                    Vec2(
-                        (normY * geom.width).coerceIn(geom.ballRadius, geom.width - geom.ballRadius),
-                        (normX * geom.height).coerceIn(geom.ballRadius, geom.height - geom.ballRadius),
-                    )
-                } else {
-                    Vec2(
-                        (normX * geom.width).coerceIn(geom.ballRadius, geom.width - geom.ballRadius),
-                        (normY * geom.height).coerceIn(geom.ballRadius, geom.height - geom.ballRadius),
-                    )
-                }
+                val rawCoarse = homography.screenNormToTable(Vec2((x + 0.5f) / gridW, (y + 0.5f) / gridH))
+                val coarse = Vec2(
+                    rawCoarse.x.coerceIn(geom.ballRadius, geom.width - geom.ballRadius),
+                    rawCoarse.y.coerceIn(geom.ballRadius, geom.height - geom.ballRadius),
+                )
 
                 val core = refineCueBallOnPixels(
                     pixels = fullPixels,
@@ -1473,6 +1569,7 @@ object PoolVisionAnalyzer {
                     bounds = bounds,
                     geom = geom,
                     isVerticalTable = isVerticalTable,
+                    homography = homography,
                 )
                 if (core.solidFillRatio >= 0.42f && core.solidFillRatio > bestScore) {
                     bestScore = core.solidFillRatio
@@ -1499,6 +1596,7 @@ object PoolVisionAnalyzer {
         geometry: TableGeometry,
         sensitivity: Float,
         isVerticalTable: Boolean,
+        homography: TableHomography,
     ): List<RawCluster> {
         val visited = BooleanArray(gridW * gridH)
         val queue = IntArray(gridW * gridH)
@@ -1512,19 +1610,11 @@ object PoolVisionAnalyzer {
         val maxMergedArea = max(84, (expectedCircleArea * 6.50f).roundToInt())
 
         fun toTablePos(gx: Float, gy: Float): Vec2 {
-            val normX = ((gx + 0.5f) / gridW - bounds.left) / bounds.width
-            val normY = ((gy + 0.5f) / gridH - bounds.top) / bounds.height
-            return if (isVerticalTable) {
-                Vec2(
-                    x = (normY * geometry.width).coerceIn(geometry.ballRadius, geometry.width - geometry.ballRadius),
-                    y = (normX * geometry.height).coerceIn(geometry.ballRadius, geometry.height - geometry.ballRadius),
-                )
-            } else {
-                Vec2(
-                    x = (normX * geometry.width).coerceIn(geometry.ballRadius, geometry.width - geometry.ballRadius),
-                    y = (normY * geometry.height).coerceIn(geometry.ballRadius, geometry.height - geometry.ballRadius),
-                )
-            }
+            val raw = homography.screenNormToTable(Vec2((gx + 0.5f) / gridW, (gy + 0.5f) / gridH))
+            return Vec2(
+                x = raw.x.coerceIn(geometry.ballRadius, geometry.width - geometry.ballRadius),
+                y = raw.y.coerceIn(geometry.ballRadius, geometry.height - geometry.ballRadius),
+            )
         }
 
         for (y in yStart until yEnd) {
@@ -1740,6 +1830,7 @@ object PoolVisionAnalyzer {
         bounds: NormalizedRect,
         isVerticalTable: Boolean,
         isFeltColor: (Float, Float, Float) -> Boolean,
+        homography: TableHomography,
     ): List<PoolBall> {
         val out = mutableListOf<PoolBall>()
         if (manualCuePosition != null) {
@@ -1787,6 +1878,7 @@ object PoolVisionAnalyzer {
                         geom = geometry,
                         isVerticalTable = isVerticalTable,
                         isFeltColor = isFeltColor,
+                        homography = homography,
                     )
                 } else {
                     cluster.position
@@ -1803,6 +1895,7 @@ object PoolVisionAnalyzer {
                         fallbackCluster = cluster,
                         solidSeq = nextSolidIdx,
                         stripeSeq = nextStripeIdx,
+                        homography = homography,
                     )
                 } else {
                     val isEight = cluster.avgVal < 0.20f && cluster.avgSat < 0.30f
@@ -1846,14 +1939,13 @@ object PoolVisionAnalyzer {
         geom: TableGeometry,
         isVerticalTable: Boolean,
         isFeltColor: (Float, Float, Float) -> Boolean,
+        homography: TableHomography,
     ): Vec2 {
-        val bLeft = bounds.left * frameWidth
-        val bTop = bounds.top * frameHeight
         val bw = bounds.width * frameWidth
         val bh = bounds.height * frameHeight
         val shortSide = min(bw, bh)
         val estRadiusPx = (geom.ballRadius * shortSide).coerceIn(4f, 44f)
-        val coarsePx = toBitmapPoint(coarsePos, bLeft, bTop, bw, bh, geom.width, geom.height, isVerticalTable)
+        val coarsePx = homography.tableToScreen(coarsePos)
 
         val winR = (estRadiusPx * 1.45f).toInt().coerceIn(5, 64)
         val x0 = (coarsePx.x.toInt() - winR).coerceIn(1, frameWidth - 2)
@@ -1876,7 +1968,7 @@ object PoolVisionAnalyzer {
                 val dx = ax - coarsePx.x
                 if (dx * dx + dy * dy > maxDiskRSq) continue
                 val c = pixels[rowOff + ax]
-                AndroidColor.RGBToHSV((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
+                rgbToHsvPure((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
                 if (!isFeltColor(hsv[0], hsv[1], hsv[2]) && (hsv[1] >= 0.20f || hsv[2] >= 0.54f || hsv[2] <= 0.24f)) {
                     isObj[py * rw + px] = true
                 }
@@ -1933,16 +2025,7 @@ object PoolVisionAnalyzer {
             finalY = coarsePx.y + shiftY * scale
         }
 
-        val refinedTable = bitmapPointToTable(
-            px = finalX,
-            py = finalY,
-            bLeft = bLeft,
-            bTop = bTop,
-            bw = bw,
-            bh = bh,
-            geom = geom,
-            isVerticalTable = isVerticalTable,
-        )
+        val refinedTable = homography.screenToTable(Vec2(finalX, finalY))
         return Vec2(
             refinedTable.x.coerceIn(geom.ballRadius, geom.width - geom.ballRadius),
             refinedTable.y.coerceIn(geom.ballRadius, geom.height - geom.ballRadius),
@@ -1964,14 +2047,13 @@ object PoolVisionAnalyzer {
         fallbackCluster: RawCluster,
         solidSeq: Int,
         stripeSeq: Int,
+        homography: TableHomography,
     ): Pair<BallKind, Int> {
-        val bLeft = bounds.left * frameWidth
-        val bTop = bounds.top * frameHeight
         val bw = bounds.width * frameWidth
         val bh = bounds.height * frameHeight
         val shortSide = min(bw, bh)
         val radiusPx = (geom.ballRadius * shortSide * 0.90f).coerceIn(3.5f, 38f)
-        val center = toBitmapPoint(pos, bLeft, bTop, bw, bh, geom.width, geom.height, isVerticalTable)
+        val center = homography.tableToScreen(pos)
 
         val x0 = (center.x - radiusPx).toInt().coerceIn(0, frameWidth - 1)
         val x1 = (center.x + radiusPx).toInt().coerceIn(x0, frameWidth - 1)
@@ -1994,7 +2076,7 @@ object PoolVisionAnalyzer {
                 val dx = px - center.x
                 if (dx * dx + dy * dy > rSq) continue
                 val c = pixels[rowOff + px]
-                AndroidColor.RGBToHSV((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
+                rgbToHsvPure((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
                 total++
                 when {
                     hsv[2] >= 0.62f && hsv[1] <= 0.30f -> whiteCount++
@@ -2086,7 +2168,7 @@ object PoolVisionAnalyzer {
                         continue
                     }
                     val c = pixels[rowOff + x]
-                    AndroidColor.RGBToHSV((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
+                    rgbToHsvPure((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
                     // Active turn timer rings/bars glow bright green, cyan, or gold-amber
                     val h = hsv[0]
                     val s = hsv[1]
@@ -2129,20 +2211,15 @@ object PoolVisionAnalyzer {
         geom: TableGeometry,
         isVerticalTable: Boolean,
         aimAngleRad: Float?,
+        homography: TableHomography,
     ): Boolean {
-        val bLeft = bounds.left * frameWidth
-        val bTop = bounds.top * frameHeight
         val bw = bounds.width * frameWidth
         val bh = bounds.height * frameHeight
         val shortSide = min(bw, bh)
         val ballRadiusPx = (geom.ballRadius * shortSide).coerceIn(5f, 44f)
-        val cuePx = toBitmapPoint(cuePos, bLeft, bTop, bw, bh, geom.width, geom.height, isVerticalTable)
-        val otherPx = otherBalls.map {
-            toBitmapPoint(it.position, bLeft, bTop, bw, bh, geom.width, geom.height, isVerticalTable)
-        }
-        val aimScreenRad = aimAngleRad?.let {
-            tableAngleToScreenAngle(it, bw, bh, geom.width, geom.height, isVerticalTable)
-        }
+        val cuePx = homography.tableToScreen(cuePos)
+        val otherPx = otherBalls.map { homography.tableToScreen(it.position) }
+        val aimScreenRad = aimAngleRad?.let { homography.tableAngleToScreenAngle(cuePos, it) }
 
         val innerR = ballRadiusPx * 1.20f
         val outerR = ballRadiusPx * 2.25f
@@ -2177,7 +2254,7 @@ object PoolVisionAnalyzer {
                 }
                 octantSamples[oct]++
                 val c = pixels[py * frameWidth + px]
-                AndroidColor.RGBToHSV((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
+                rgbToHsvPure((c ushr 16) and 0xFF, (c ushr 8) and 0xFF, c and 0xFF, hsv)
                 val isHaloGlow = (hsv[2] >= 0.78f && hsv[1] <= 0.28f) ||
                     (hsv[2] >= 0.68f && hsv[1] >= 0.40f && (hsv[0] in 32f..65f || hsv[0] in 155f..210f))
                 if (isHaloGlow) {

@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.view.MotionEvent
 import android.view.View
 import com.example.accessibility.ShotGesturePlanner
@@ -19,11 +20,13 @@ import com.example.model.BallInHandState
 import com.example.model.BallKind
 import com.example.model.CushionRayTrace
 import com.example.model.NormalizedRect
+import com.example.model.PocketSource
 import com.example.model.PoolBall
 import com.example.model.ShotSolution
 import com.example.model.ShotType
 import com.example.model.TableCorners
 import com.example.model.TableGeometry
+import com.example.model.TableHomography
 import com.example.model.TableSpec
 import com.example.model.Vec2
 import com.example.model.VisionFrameResult
@@ -95,6 +98,51 @@ class OverlayTrajectoryView(context: Context) : View(context) {
     private var dragTarget: DragTarget = DragTarget.NONE
     private var lastTouchX = 0f
     private var lastTouchY = 0f
+    private var activeHomography: TableHomography? = null
+    private var activeOffX = 0f
+    private var activeOffY = 0f
+
+    private val pocketDetectedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2.2f)
+        color = Color.argb(230, 28, 232, 181)
+    }
+    private val pocketDefaultPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2.0f)
+        pathEffect = DashPathEffect(floatArrayOf(dp(4.5f), dp(3.5f)), 0f)
+        color = Color.argb(225, 255, 196, 64)
+    }
+    private val handleNumberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(12, 18, 24)
+        textSize = dp(12f)
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    private val loupeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(220, 14, 22, 30)
+    }
+    private val loupeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2.4f)
+        color = Color.argb(245, 0, 229, 255)
+    }
+    private val loupeCrossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(1.4f)
+        color = Color.argb(235, 255, 206, 72)
+    }
+    private val invalidBannerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 255, 92, 92)
+        style = Paint.Style.FILL
+    }
+    private val cueUncertainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2.0f)
+        pathEffect = DashPathEffect(floatArrayOf(dp(4f), dp(3f)), 0f)
+        color = Color.argb(225, 255, 196, 64)
+    }
 
     var onBoundsEdited: ((NormalizedRect) -> Unit)? = null
     var onCornersEdited: ((TableCorners) -> Unit)? = null
@@ -751,6 +799,19 @@ class OverlayTrajectoryView(context: Context) : View(context) {
         val geom = currentGeometry(tw, th)
         val shortSide = minOf(tw, th)
         val ballPx = geom.ballRadius * shortSide
+        val activeCorners = if (editMode == OverlayEditMode.EDIT_TABLE) {
+            editableCorners
+        } else {
+            frameResult?.tableCorners ?: editableCorners
+        }
+        activeOffX = offX
+        activeOffY = offY
+        activeHomography = TableHomography.fromCorners(
+            corners = activeCorners,
+            displayWidthPx = dw.toInt().coerceAtLeast(1),
+            displayHeightPx = dh.toInt().coerceAtLeast(1),
+            geometry = geom,
+        )
 
         if (editMode != OverlayEditMode.NONE) {
             canvas.drawRect(0f, 0f, vw, vh, editScrimPaint)
@@ -772,24 +833,74 @@ class OverlayTrajectoryView(context: Context) : View(context) {
         }
 
         if (editMode == OverlayEditMode.EDIT_TABLE) {
-            canvas.drawLine(left + tw / 2f, top, left + tw / 2f, bottom, editGridPaint)
-            canvas.drawLine(left, top + th / 2f, right, top + th / 2f, editGridPaint)
+            // Homography-projected center grid lines
+            val midTop = toScreenPoint(Vec2(geom.width * 0.5f, 0f), left, top, tw, th, geom)
+            val midBot = toScreenPoint(Vec2(geom.width * 0.5f, geom.height), left, top, tw, th, geom)
+            val midL = toScreenPoint(Vec2(0f, geom.height * 0.5f), left, top, tw, th, geom)
+            val midR = toScreenPoint(Vec2(geom.width, geom.height * 0.5f), left, top, tw, th, geom)
+            canvas.drawLine(midTop.x, midTop.y, midBot.x, midBot.y, editGridPaint)
+            canvas.drawLine(midL.x, midL.y, midR.x, midR.y, editGridPaint)
+
+            // Live pocket markers: solid emerald = detected, dashed amber = default fallback
             geom.pockets().forEach { pocket ->
                 val pPt = toScreenPoint(pocket.position, left, top, tw, th, geom)
-                canvas.drawCircle(pPt.x, pPt.y, ballPx * 1.48f, pocketPreviewPaint)
-            }
-            val handleR = dp(10.5f)
-            listOf(
-                PointF(editableCorners.topLeft.x * dw - offX, editableCorners.topLeft.y * dh - offY),
-                PointF(editableCorners.topRight.x * dw - offX, editableCorners.topRight.y * dh - offY),
-                PointF(editableCorners.bottomLeft.x * dw - offX, editableCorners.bottomLeft.y * dh - offY),
-                PointF(editableCorners.bottomRight.x * dw - offX, editableCorners.bottomRight.y * dh - offY),
-            ).forEach { corner ->
-                canvas.drawCircle(corner.x, corner.y, handleR, handleFillPaint)
-                canvas.drawCircle(corner.x, corner.y, handleR, handleStrokePaint)
+                val paint = if (pocket.source == PocketSource.DETECTED) pocketDetectedPaint else pocketDefaultPaint
+                canvas.drawCircle(pPt.x, pPt.y, ballPx * 1.48f, paint)
             }
 
-            if (powerBarMode != AutoShootMode.CUE_PULLBACK) {
+            // Live detected balls preview during calibration
+            frameResult?.balls?.forEach { ball ->
+                val bPt = toScreenPoint(ball.position, left, top, tw, th, geom)
+                canvas.drawCircle(bPt.x, bPt.y, ballPx * 0.95f, if (ball.kind == BallKind.CUE) cueHandleFillPaint else ghostStrokePaint)
+            }
+
+            // Numbered corner handles 1-2-3-4
+            val handleR = dp(14.5f)
+            val cornerList = listOf(
+                PointF(editableCorners.topLeft.x * dw - offX, editableCorners.topLeft.y * dh - offY),
+                PointF(editableCorners.topRight.x * dw - offX, editableCorners.topRight.y * dh - offY),
+                PointF(editableCorners.bottomRight.x * dw - offX, editableCorners.bottomRight.y * dh - offY),
+                PointF(editableCorners.bottomLeft.x * dw - offX, editableCorners.bottomLeft.y * dh - offY),
+            )
+            cornerList.forEachIndexed { idx, corner ->
+                canvas.drawCircle(corner.x, corner.y, handleR, handleFillPaint)
+                canvas.drawCircle(corner.x, corner.y, handleR, handleStrokePaint)
+                canvas.drawText((idx + 1).toString(), corner.x, corner.y + dp(4.2f), handleNumberPaint)
+            }
+
+            // Magnifier loupe while dragging any corner handle
+            val activeCornerIdx = when (dragTarget) {
+                DragTarget.TOP_LEFT -> 0
+                DragTarget.TOP_RIGHT -> 1
+                DragTarget.BOTTOM_RIGHT -> 2
+                DragTarget.BOTTOM_LEFT -> 3
+                else -> -1
+            }
+            if (activeCornerIdx >= 0) {
+                val pt = cornerList[activeCornerIdx]
+                val loupeR = dp(40f)
+                val offsetAbove = dp(76f)
+                val lx = pt.x.coerceIn(loupeR + dp(10f), vw - loupeR - dp(10f))
+                val ly = if (pt.y - offsetAbove - loupeR > dp(46f)) pt.y - offsetAbove else pt.y + offsetAbove
+                canvas.drawCircle(lx, ly, loupeR, loupeBgPaint)
+                // Draw zoomed corner edges inside loupe
+                val prevPt = cornerList[(activeCornerIdx + 3) % 4]
+                val nextPt = cornerList[(activeCornerIdx + 1) % 4]
+                val dirP = Vec2(prevPt.x - pt.x, prevPt.y - pt.y).normalized()
+                val dirN = Vec2(nextPt.x - pt.x, nextPt.y - pt.y).normalized()
+                canvas.drawLine(lx, ly, lx + dirP.x * (loupeR - dp(4f)), ly + dirP.y * (loupeR - dp(4f)), editFramePaint)
+                canvas.drawLine(lx, ly, lx + dirN.x * (loupeR - dp(4f)), ly + dirN.y * (loupeR - dp(4f)), editFramePaint)
+                // Fine crosshair
+                canvas.drawLine(lx - dp(14f), ly, lx + dp(14f), ly, loupeCrossPaint)
+                canvas.drawLine(lx, ly - dp(14f), lx, ly + dp(14f), loupeCrossPaint)
+                canvas.drawCircle(lx, ly, loupeR, loupeBorderPaint)
+                canvas.drawText("Corner ${activeCornerIdx + 1}", lx, ly - dp(18f), editHintTextPaint.apply { textAlign = Paint.Align.CENTER })
+                editHintTextPaint.textAlign = Paint.Align.LEFT
+            }
+
+            if (activeHomography?.isFallback == true) {
+                drawEditHint(canvas, vw, "Calibration invalid — move corners so lines don't cross")
+            } else if (powerBarMode != AutoShootMode.CUE_PULLBACK) {
                 val bx = editablePowerBarXNorm * dw - offX
                 val bTop = editablePowerBarTopYNorm * dh - offY
                 val bBot = editablePowerBarBottomYNorm * dh - offY
@@ -807,9 +918,9 @@ class OverlayTrajectoryView(context: Context) : View(context) {
                 editHintTextPaint.textAlign = Paint.Align.CENTER
                 canvas.drawText("PWR", badgeRect.centerX(), badgeRect.centerY() + dp(4f), editHintTextPaint)
                 editHintTextPaint.textAlign = prevAlign
-                drawEditHint(canvas, vw, "Align 4 corners & power slider, then tap Done to save & lock")
+                drawEditHint(canvas, vw, "Match corners 1–4 to felt & tap Looks Good")
             } else {
-                drawEditHint(canvas, vw, "Drag the 4 corners to the inner rails, then tap Done to save & lock")
+                drawEditHint(canvas, vw, "Match corners 1–4 to felt & tap Looks Good")
             }
             return
         }
@@ -851,7 +962,19 @@ class OverlayTrajectoryView(context: Context) : View(context) {
         }
 
         if (res == null) return
+        // Draw pocket source markers in normal mode too (emerald solid = detected, amber dashed = default)
+        geom.pockets().forEach { pocket ->
+            val pPt = toScreenPoint(pocket.position, left, top, tw, th, geom)
+            val paint = if (pocket.source == PocketSource.DETECTED) pocketDetectedPaint else pocketDefaultPaint
+            canvas.drawCircle(pPt.x, pPt.y, ballPx * 1.48f, paint)
+        }
         drawTrackedBallMarkers(canvas, res, left, top, tw, th, geom, ballPx)
+        if (res.cueUncertain) {
+            res.balls.firstOrNull { it.kind == BallKind.CUE }?.let { cue ->
+                val cPt = toScreenPoint(cue.position, left, top, tw, th, geom)
+                canvas.drawCircle(cPt.x, cPt.y, ballPx * 1.72f, cueUncertainPaint)
+            }
+        }
 
         val activeRay = res.activeCushionRay
         val activeSol = res.solutions.getOrNull(selectedIndex)
@@ -1228,6 +1351,11 @@ class OverlayTrajectoryView(context: Context) : View(context) {
         th: Float,
         geom: TableGeometry,
     ): PointF {
+        val h = activeHomography
+        if (h != null) {
+            val px = h.tableToScreen(v)
+            return PointF(px.x - activeOffX, px.y - activeOffY)
+        }
         val vertical = th > tw * 1.12f
         return if (vertical) {
             PointF(
@@ -1251,6 +1379,14 @@ class OverlayTrajectoryView(context: Context) : View(context) {
         th: Float,
         geom: TableGeometry,
     ): Vec2 {
+        val h = activeHomography
+        if (h != null) {
+            val t = h.screenToTable(Vec2(sx + activeOffX, sy + activeOffY))
+            return Vec2(
+                t.x.coerceIn(geom.ballRadius, geom.width - geom.ballRadius),
+                t.y.coerceIn(geom.ballRadius, geom.height - geom.ballRadius),
+            )
+        }
         val normX = ((sx - left) / tw.coerceAtLeast(1f)).coerceIn(0f, 1f)
         val normY = ((sy - top) / th.coerceAtLeast(1f)).coerceIn(0f, 1f)
         val vertical = th > tw * 1.12f

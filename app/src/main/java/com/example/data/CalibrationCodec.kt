@@ -5,7 +5,9 @@ import com.example.model.AutoShootMode
 import com.example.model.FeltPreset
 import com.example.model.FollowMode
 import com.example.model.GameCalibration
+import com.example.model.OperatingMode
 import com.example.model.OverlayRenderMode
+import com.example.model.PowerCalibrationCurve
 import com.example.model.SpinConfig
 import com.example.model.TableCorners
 import com.example.model.TouchBackend
@@ -78,9 +80,14 @@ object CalibrationCodec {
                     append("aimPreset").append(KV_SEP).append(cal.aimLockPreset.name).append('\n')
                     append("gainGuess").append(KV_SEP).append(cal.learnedGainGuess).append('\n')
                     append("delayGuess").append(KV_SEP).append(cal.learnedDelayMsGuess).append('\n')
+                    append("gainKey").append(KV_SEP).append(cal.aimGainTableKey.replace("\n", "").replace("=", "_")).append('\n')
                     append("trickShot").append(KV_SEP).append(cal.trickShotMode).append('\n')
                     append("rapidRunOut").append(KV_SEP).append(cal.rapidRunOutMode).append('\n')
-                    append("minAutoProb").append(KV_SEP).append(cal.minAutoShootProbPercent)
+                    append("minAutoProb").append(KV_SEP).append(cal.minAutoShootProbPercent).append('\n')
+                    append("setupDone").append(KV_SEP).append(cal.setupCompleted).append('\n')
+                    append("opMode").append(KV_SEP).append(cal.operatingMode.name).append('\n')
+                    append("gateHud").append(KV_SEP).append(cal.showGateChecklistOverlay).append('\n')
+                    append("pwrCurve").append(KV_SEP).append(cal.powerCurve?.encode().orEmpty())
                 }
             }
     }
@@ -111,8 +118,8 @@ object CalibrationCodec {
             val spinPair = parseVec2(map["spin"], Vec2(0f, 0f), -1f, 1f, -1f, 1f)
             val felt = runCatching { FeltPreset.valueOf(map["felt"] ?: FeltPreset.AUTO.name) }
                 .getOrDefault(FeltPreset.AUTO)
-            val shootMode = runCatching { AutoShootMode.valueOf(map["shootMode"] ?: AutoShootMode.CUE_PULLBACK.name) }
-                .getOrDefault(AutoShootMode.CUE_PULLBACK)
+            val shootMode = runCatching { AutoShootMode.valueOf(map["shootMode"] ?: AutoShootMode.POWER_BAR_LEFT.name) }
+                .getOrDefault(AutoShootMode.POWER_BAR_LEFT)
 
             val topY = (map["pwrTop"]?.toFloatOrNull() ?: 0.25f).coerceIn(0.08f, 0.75f)
             val botY = (map["pwrBot"]?.toFloatOrNull() ?: 0.74f).coerceIn(topY + 0.14f, 0.94f)
@@ -150,13 +157,13 @@ object CalibrationCodec {
                 cushionShots = map["cush"]?.toBooleanStrictOrNull() ?: true,
                 comboShots = map["combo"]?.toBooleanStrictOrNull() ?: true,
                 showDeflectionPath = map["defl"]?.toBooleanStrictOrNull() ?: true,
-                matchPreExistingLine = map["preLine"]?.toBooleanStrictOrNull() ?: true,
+                matchPreExistingLine = map["preLine"]?.toBooleanStrictOrNull() ?: false,
                 spinConfig = SpinConfig(spinPair.x, spinPair.y),
                 autoShootMode = shootMode,
                 autoAlignBeforeShoot = map["alignBefore"]?.toBooleanStrictOrNull() ?: true,
                 autoShootPowerScale = (map["pwrScale"]?.toFloatOrNull() ?: 1.0f).coerceIn(0.6f, 1.4f),
                 autoFireWhenReady = map["autoFire"]?.toBooleanStrictOrNull() ?: false,
-                respectTurnDetection = map["turnDetect"]?.toBooleanStrictOrNull() ?: true,
+                respectTurnDetection = map["turnDetect"]?.toBooleanStrictOrNull() ?: false,
                 autoHandleBallInHand = map["autoBih"]?.toBooleanStrictOrNull() ?: true,
                 useCustomPowerBar = map["customPwr"]?.toBooleanStrictOrNull() ?: false,
                 powerBarXNorm = (map["pwrX"]?.toFloatOrNull() ?: 0.065f).coerceIn(0.02f, 0.98f),
@@ -179,9 +186,16 @@ object CalibrationCodec {
                 aimLockPreset = aimPreset,
                 learnedGainGuess = (map["gainGuess"]?.toFloatOrNull() ?: 1.0f).coerceIn(0.08f, 10.0f),
                 learnedDelayMsGuess = (map["delayGuess"]?.toFloatOrNull() ?: 48.0f).coerceIn(0f, 192.0f),
+                aimGainTableKey = map["gainKey"].orEmpty(),
                 trickShotMode = map["trickShot"]?.toBooleanStrictOrNull() ?: false,
                 rapidRunOutMode = map["rapidRunOut"]?.toBooleanStrictOrNull() ?: true,
-                minAutoShootProbPercent = (map["minAutoProb"]?.toIntOrNull() ?: 32).coerceIn(12, 85),
+                minAutoShootProbPercent = (map["minAutoProb"]?.toIntOrNull() ?: 12).coerceIn(5, 85),
+                setupCompleted = map["setupDone"]?.toBooleanStrictOrNull() ?: false,
+                operatingMode = runCatching {
+                    OperatingMode.valueOf(map["opMode"] ?: OperatingMode.AUTO_SHOT.name)
+                }.getOrDefault(OperatingMode.AUTO_SHOT),
+                showGateChecklistOverlay = map["gateHud"]?.toBooleanStrictOrNull() ?: true,
+                powerCurve = PowerCalibrationCurve.decode(map["pwrCurve"]),
             )
         }
         return result

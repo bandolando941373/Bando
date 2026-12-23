@@ -20,14 +20,21 @@ class BallTracker {
         var eightVotes: Int,
         var missedFrames: Int = 0,
         var lastSeenMs: Long = 0L,
+        var pendingJumpPos: Vec2? = null,
+        var wasMoving: Boolean = false,
     )
 
     private val tracked = mutableListOf<TrackedEntry>()
     private var nextObjectId = 100
 
+    /** True when the cue ball was held from a previous frame due to a brief detection drop. */
+    var isCueUncertain: Boolean = false
+        private set
+
     fun reset() {
         tracked.clear()
         nextObjectId = 100
+        isCueUncertain = false
     }
 
     fun update(
@@ -39,6 +46,8 @@ class BallTracker {
         val matchRadius = (geometry.ballRadius * 3.0f).coerceIn(0.06f, 0.16f)
         val jitterEps = 0.0055f
         val movingSpeedThresh = 0.0075f
+        val singleFrameJumpThresh = (geometry.ballRadius * 1.65f).coerceIn(0.045f, 0.11f)
+        var cueHeldThisFrame = false
 
         val matchedDetIdx = BooleanArray(detections.size)
         val matchedTrackIdx = BooleanArray(tracked.size)
@@ -76,17 +85,45 @@ class BallTracker {
             val delta = det.position - prevPos
             val stepLen = delta.length()
 
+            // Single-frame teleport rejection: if a stationary ball suddenly jumps far, hold once until next frame confirms
+            val pending = entry.pendingJumpPos
+            val confirmJump = pending != null && (det.position - pending).length() < geometry.ballRadius * 1.25f
+            val isUnconfirmedJump = manualCuePosition == null &&
+                stepLen > singleFrameJumpThresh &&
+                !entry.wasMoving &&
+                !confirmJump
+
             val nextPos = when {
-                det.kind == BallKind.CUE && manualCuePosition != null -> manualCuePosition
-                stepLen < jitterEps -> Vec2(
-                    prevPos.x * 0.65f + det.position.x * 0.35f,
-                    prevPos.y * 0.65f + det.position.y * 0.35f,
-                )
-                stepLen < 0.028f -> Vec2(
-                    prevPos.x * 0.35f + det.position.x * 0.65f,
-                    prevPos.y * 0.35f + det.position.y * 0.65f,
-                )
-                else -> det.position
+                det.kind == BallKind.CUE && manualCuePosition != null -> {
+                    entry.pendingJumpPos = null
+                    manualCuePosition
+                }
+                isUnconfirmedJump -> {
+                    entry.pendingJumpPos = det.position
+                    if (det.kind == BallKind.CUE) cueHeldThisFrame = true
+                    prevPos
+                }
+                stepLen < jitterEps -> {
+                    entry.pendingJumpPos = null
+                    Vec2(
+                        prevPos.x * 0.65f + det.position.x * 0.35f,
+                        prevPos.y * 0.65f + det.position.y * 0.35f,
+                    )
+                }
+                stepLen < 0.028f -> {
+                    entry.pendingJumpPos = null
+                    Vec2(
+                        prevPos.x * 0.35f + det.position.x * 0.65f,
+                        prevPos.y * 0.35f + det.position.y * 0.65f,
+                    )
+                }
+                else -> {
+                    entry.pendingJumpPos = null
+                    Vec2(
+                        prevPos.x * 0.15f + det.position.x * 0.85f,
+                        prevPos.y * 0.15f + det.position.y * 0.85f,
+                    )
+                }
             }
 
             // Update Solid/Stripe/Eight temporal votes to eliminate 1-frame flicker
@@ -131,10 +168,12 @@ class BallTracker {
             val stabilizedLabel = if (stabilizedNumber == 0) "Cue" else stabilizedNumber.toString()
 
             val dtSec = ((nowMs - entry.lastSeenMs).coerceIn(16L, 250L)) / 1000f
-            val vel = delta / dtSec
-            val moving = stepLen > movingSpeedThresh
+            val effectiveDelta = nextPos - prevPos
+            val vel = effectiveDelta / dtSec
+            val moving = !isUnconfirmedJump && effectiveDelta.length() > movingSpeedThresh
 
             entry.missedFrames = 0
+            entry.wasMoving = moving
             entry.lastSeenMs = nowMs
             entry.ball = det.copy(
                 id = entry.id,
@@ -144,21 +183,33 @@ class BallTracker {
                 label = stabilizedLabel,
                 velocity = vel,
                 isMoving = moving,
+                confidence = if (isUnconfirmedJump) (det.confidence * 0.55f).coerceAtLeast(0.25f) else det.confidence,
             )
             updatedEntries.add(entry)
         }
 
-        // Briefly retain recently missed tracks (<= 2 frames) if not near a pocket, so 1-frame flicker doesn't drop a ball
+        // Retain recently missed tracks; hold cue ball briefly (up to 3 frames) flagged as uncertain
         for (ti in tracked.indices) {
             if (matchedTrackIdx[ti]) continue
             val entry = tracked[ti]
             val nearPocket = geometry.pockets().any {
                 (it.position - entry.ball.position).length() <= geometry.pocketCaptureRadius * 1.45f
             }
-            val maxMissed = if (nearPocket || entry.ball.kind == BallKind.CUE) 0 else 2
+            val maxMissed = when {
+                entry.ball.kind == BallKind.CUE && !nearPocket -> 3
+                nearPocket -> 0
+                else -> 2
+            }
             if (entry.missedFrames < maxMissed) {
                 entry.missedFrames++
-                entry.ball = entry.ball.copy(isMoving = false, velocity = Vec2(0f, 0f))
+                if (entry.ball.kind == BallKind.CUE) {
+                    cueHeldThisFrame = true
+                }
+                entry.ball = entry.ball.copy(
+                    isMoving = false,
+                    velocity = Vec2(0f, 0f),
+                    confidence = (entry.ball.confidence * 0.80f).coerceAtLeast(0.2f),
+                )
                 updatedEntries.add(entry)
             }
         }
@@ -183,6 +234,7 @@ class BallTracker {
             updatedEntries.add(newEntry)
         }
 
+        isCueUncertain = cueHeldThisFrame
         tracked.clear()
         tracked.addAll(updatedEntries)
         return tracked.map { it.ball }

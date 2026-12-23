@@ -6,6 +6,7 @@ import com.example.model.BallKind
 import com.example.model.CushionRayTrace
 import com.example.model.Pocket
 import com.example.model.PoolBall
+import com.example.model.PowerCalibrationCurve
 import com.example.model.ShotSolution
 import com.example.model.ShotType
 import com.example.model.SpinConfig
@@ -27,6 +28,7 @@ object TrajectorySolver {
     const val MAX_CUT_ANGLE_DEG = 75f
     const val AUTO_SHOT_MIN_POWER = 18
     const val AUTO_SHOT_MAX_POWER = 85
+    const val MAX_VERIFY_ANGLE_ERR_RAD = 0.070f // ~4.0 degrees
 
     fun selectLegalTargetBalls(
         balls: List<PoolBall>,
@@ -224,6 +226,7 @@ object TrajectorySolver {
         targetGroup: BallGroup = BallGroup.OPEN,
         spin: SpinConfig = SpinConfig(),
         geometry: TableGeometry = TableSpec.DEFAULT_GEOMETRY,
+        powerCurve: PowerCalibrationCurve? = null,
     ): ShotSolution? {
         val cueBall = balls.firstOrNull { it.kind == BallKind.CUE } ?: return null
         val legalTargets = selectLegalTargetBalls(balls, targetGroup)
@@ -279,7 +282,8 @@ object TrajectorySolver {
                     AUTO_SHOT_MIN_POWER / 100f,
                     AUTO_SHOT_MAX_POWER / 100f,
                 )
-                val powerPct = (rawPower01 * 100f).roundToInt().coerceIn(AUTO_SHOT_MIN_POWER, AUTO_SHOT_MAX_POWER)
+                val rawPowerPct = (rawPower01 * 100f).roundToInt().coerceIn(AUTO_SHOT_MIN_POWER, AUTO_SHOT_MAX_POWER)
+                val powerPct = powerCurve?.adjustPowerPercent(rawPowerPct, cueDist + objDist) ?: rawPowerPct
 
                 val thrownObjDir = applyCutAndEnglishThrow(toPocket, aim, cutDeg, spin)
                 val (shortDeflection, fullDeflection) = computeCueDeflectionLines(
@@ -1675,8 +1679,8 @@ object TrajectorySolver {
 
         val expectedAngle = atan2(toAim.y, toAim.x)
         val angleErr = abs(normalizeAngle(aimAngleRad - expectedAngle))
-        val maxAngleErr = (geometry.ballRadius * 0.54f / aimDist.coerceAtLeast(geometry.twoR))
-            .coerceIn(0.020f, 0.055f)
+        val maxAngleErr = (geometry.ballRadius * 0.85f / aimDist.coerceAtLeast(geometry.twoR))
+            .coerceIn(0.035f, MAX_VERIFY_ANGLE_ERR_RAD)
         if (angleErr > maxAngleErr) return false
 
         val trace = traceCushionShotRay(
@@ -1691,7 +1695,7 @@ object TrajectorySolver {
         )
         val tracedPocket = trace.targetPocket ?: return false
         val tracedGhost = trace.ghostImpactCenter ?: return false
-        if ((tracedGhost - ghostBall).length() > geometry.ballRadius * 0.78f) return false
+        if ((tracedGhost - ghostBall).length() > geometry.ballRadius * 1.05f) return false
         return expectedPocketId == null || tracedPocket.id == expectedPocketId
     }
 

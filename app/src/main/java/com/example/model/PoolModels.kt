@@ -73,48 +73,102 @@ data class TableGeometry(
     val height: Float = TableSpec.TABLE_HEIGHT,
     val ballRadius: Float = TableSpec.BALL_RADIUS,
     val detectedPockets: List<Pocket>? = null,
+    val rawAspectRatio: Float = width,
+    val aspectOutOfRange: Boolean = false,
+    val radiusMeasured: Boolean = false,
+    val radiusSampleCount: Int = 0,
+    val calibrationInvalid: Boolean = false,
+    val corners: TableCorners? = null,
 ) {
     val twoR: Float get() = ballRadius * 2f
     val pocketCaptureRadius: Float get() = ballRadius * 2.05f
 
+    /**
+     * Per-pocket fallback: keeps every confidently detected pocket (confidence >= 0.35)
+     * and fills only missing pocket IDs from default corner/side geometry.
+     */
     fun pockets(): List<Pocket> {
-        if (!detectedPockets.isNullOrEmpty() && detectedPockets.size == 6) {
-            return detectedPockets
-        }
-        return defaultPockets()
+        val defaults = defaultPockets()
+        if (detectedPockets.isNullOrEmpty()) return defaults
+        val detectedById = detectedPockets
+            .filter { it.source == PocketSource.DETECTED && it.confidence >= 0.35f }
+            .associateBy { it.id }
+        return defaults.map { def -> detectedById[def.id] ?: def }
+    }
+
+    fun detectedPocketCount(): Int = pockets().count { it.source == PocketSource.DETECTED }
+
+    fun aspectWarning(): String? {
+        if (!aspectOutOfRange) return null
+        return "Unusual table ratio (${"%.2f".format(rawAspectRatio)}:1, expected 1.55–2.35)"
+    }
+
+    fun homographyFor(
+        bounds: NormalizedRect,
+        displayWidthPx: Int,
+        displayHeightPx: Int,
+    ): TableHomography {
+        val c = corners ?: TableCorners.fromRect(bounds)
+        return TableHomography.fromCorners(c, displayWidthPx, displayHeightPx, this)
     }
 
     fun defaultPockets(): List<Pocket> {
         val inset = (ballRadius * 0.48f).coerceIn(0.010f, 0.024f)
         val midInset = inset * 0.5f
         return listOf(
-            Pocket(0, "Top-Left", Vec2(inset, inset), isCorner = true),
-            Pocket(1, "Top-Center", Vec2(width * 0.5f, midInset), isCorner = false),
-            Pocket(2, "Top-Right", Vec2(width - inset, inset), isCorner = true),
-            Pocket(3, "Bottom-Left", Vec2(inset, height - inset), isCorner = true),
-            Pocket(4, "Bottom-Center", Vec2(width * 0.5f, height - midInset), isCorner = false),
-            Pocket(5, "Bottom-Right", Vec2(width - inset, height - inset), isCorner = true),
+            Pocket(0, "Top-Left", Vec2(inset, inset), isCorner = true, source = PocketSource.DEFAULT, confidence = 0f),
+            Pocket(1, "Top-Center", Vec2(width * 0.5f, midInset), isCorner = false, source = PocketSource.DEFAULT, confidence = 0f),
+            Pocket(2, "Top-Right", Vec2(width - inset, inset), isCorner = true, source = PocketSource.DEFAULT, confidence = 0f),
+            Pocket(3, "Bottom-Left", Vec2(inset, height - inset), isCorner = true, source = PocketSource.DEFAULT, confidence = 0f),
+            Pocket(4, "Bottom-Center", Vec2(width * 0.5f, height - midInset), isCorner = false, source = PocketSource.DEFAULT, confidence = 0f),
+            Pocket(5, "Bottom-Right", Vec2(width - inset, height - inset), isCorner = true, source = PocketSource.DEFAULT, confidence = 0f),
         )
     }
 
     companion object {
+        const val MIN_EXPECTED_ASPECT = 1.55f
+        const val MAX_EXPECTED_ASPECT = 2.35f
+
+        /**
+         * Creates isotropic table geometry directly from the true pixel aspect ratio without
+         * silently clamping/warping geometry. Ratios outside [1.55..2.35] are flagged via
+         * [aspectOutOfRange] for status/diagnostics display.
+         */
         fun fromScreenBounds(
             bounds: NormalizedRect,
             displayWidthPx: Int,
             displayHeightPx: Int,
             ballRadius: Float = TableSpec.BALL_RADIUS,
             detectedPockets: List<Pocket>? = null,
+            corners: TableCorners? = null,
+            radiusMeasured: Boolean = false,
+            radiusSampleCount: Int = 0,
         ): TableGeometry {
-            val bw = bounds.width * displayWidthPx.coerceAtLeast(1)
-            val bh = bounds.height * displayHeightPx.coerceAtLeast(1)
-            val shortSide = minOf(bw, bh).coerceAtLeast(1f)
-            val longSide = maxOf(bw, bh).coerceAtLeast(1f)
-            val aspect = (longSide / shortSide).coerceIn(1.55f, 2.35f)
+            val wPx = displayWidthPx.coerceAtLeast(1)
+            val hPx = displayHeightPx.coerceAtLeast(1)
+            val validQuad = corners == null || TableHomography.isValidQuad(corners, wPx, hPx)
+            val rawAspect = if (corners != null && validQuad) {
+                TableHomography.estimateQuadAspectRatio(corners, wPx, hPx)
+            } else {
+                val bw = bounds.width * wPx
+                val bh = bounds.height * hPx
+                val shortSide = minOf(bw, bh).coerceAtLeast(1f)
+                val longSide = maxOf(bw, bh).coerceAtLeast(1f)
+                longSide / shortSide
+            }
+            val safeWidth = if (rawAspect.isFinite() && rawAspect in 0.5f..4.5f) rawAspect else TableSpec.TABLE_WIDTH
+            val outOfRange = rawAspect < MIN_EXPECTED_ASPECT || rawAspect > MAX_EXPECTED_ASPECT
             return TableGeometry(
-                width = aspect,
+                width = safeWidth,
                 height = 1.0f,
-                ballRadius = ballRadius.coerceIn(0.022f, 0.048f),
+                ballRadius = ballRadius.coerceIn(0.018f, 0.055f),
                 detectedPockets = detectedPockets,
+                rawAspectRatio = rawAspect,
+                aspectOutOfRange = outOfRange,
+                radiusMeasured = radiusMeasured,
+                radiusSampleCount = radiusSampleCount,
+                calibrationInvalid = !validQuad,
+                corners = corners,
             )
         }
     }
@@ -135,6 +189,8 @@ data class Pocket(
     val label: String,
     val position: Vec2,
     val isCorner: Boolean,
+    val source: PocketSource = PocketSource.DEFAULT,
+    val confidence: Float = 0f,
 )
 
 enum class BallKind {
@@ -274,6 +330,10 @@ data class VisionFrameResult(
     val ballInHandHint: Boolean = false,
     val ballInHandState: BallInHandState = BallInHandState.NONE,
     val bestBallInHandPlacement: BallInHandPlacement? = null,
+    val cueUncertain: Boolean = false,
+    val measuredRadiusPx: Float? = null,
+    val measuredRadiusTableUnits: Float? = null,
+    val tableCorners: TableCorners? = null,
 )
 
 enum class AutoShootMode(val label: String) {
@@ -355,13 +415,13 @@ data class GameCalibration(
     val cushionShots: Boolean = true,
     val comboShots: Boolean = true,
     val showDeflectionPath: Boolean = true,
-    val matchPreExistingLine: Boolean = true,
+    val matchPreExistingLine: Boolean = false,
     val spinConfig: SpinConfig = SpinConfig(),
-    val autoShootMode: AutoShootMode = AutoShootMode.CUE_PULLBACK,
+    val autoShootMode: AutoShootMode = AutoShootMode.POWER_BAR_LEFT,
     val autoAlignBeforeShoot: Boolean = true,
     val autoShootPowerScale: Float = 1.0f,
     val autoFireWhenReady: Boolean = false,
-    val respectTurnDetection: Boolean = true,
+    val respectTurnDetection: Boolean = false,
     val autoHandleBallInHand: Boolean = true,
     val useCustomPowerBar: Boolean = false,
     val powerBarXNorm: Float = 0.065f,
@@ -384,9 +444,14 @@ data class GameCalibration(
     val aimLockPreset: AimLockPreset = AimLockPreset.BALANCED,
     val learnedGainGuess: Float = 1.0f,
     val learnedDelayMsGuess: Float = 48.0f,
+    val aimGainTableKey: String = "",
     val trickShotMode: Boolean = false,
     val rapidRunOutMode: Boolean = true,
-    val minAutoShootProbPercent: Int = 32,
+    val minAutoShootProbPercent: Int = 12,
+    val setupCompleted: Boolean = false,
+    val operatingMode: OperatingMode = OperatingMode.AUTO_SHOT,
+    val showGateChecklistOverlay: Boolean = true,
+    val powerCurve: PowerCalibrationCurve? = null,
 ) {
     val tableBounds: NormalizedRect get() = corners.toNormalizedRect()
 
@@ -404,13 +469,13 @@ data class AppPreferences(
     val cushionShots: Boolean = true,
     val comboShots: Boolean = true,
     val showDeflectionPath: Boolean = true,
-    val matchPreExistingLine: Boolean = true,
+    val matchPreExistingLine: Boolean = false,
     val spinConfig: SpinConfig = SpinConfig(),
-    val autoShootMode: AutoShootMode = AutoShootMode.CUE_PULLBACK,
+    val autoShootMode: AutoShootMode = AutoShootMode.POWER_BAR_LEFT,
     val autoAlignBeforeShoot: Boolean = true,
     val autoShootPowerScale: Float = 1.0f,
     val autoFireWhenReady: Boolean = false,
-    val respectTurnDetection: Boolean = true,
+    val respectTurnDetection: Boolean = false,
     val autoHandleBallInHand: Boolean = true,
     val useCustomPowerBar: Boolean = false,
     val powerBarXNorm: Float = 0.065f,
@@ -442,7 +507,12 @@ data class AppPreferences(
     val aimLockPreset: AimLockPreset = AimLockPreset.BALANCED,
     val learnedGainGuess: Float = 1.0f,
     val learnedDelayMsGuess: Float = 48.0f,
+    val aimGainTableKey: String = "",
     val trickShotMode: Boolean = false,
     val rapidRunOutMode: Boolean = true,
-    val minAutoShootProbPercent: Int = 32,
+    val minAutoShootProbPercent: Int = 12,
+    val setupCompleted: Boolean = false,
+    val operatingMode: OperatingMode = OperatingMode.AUTO_SHOT,
+    val showGateChecklistOverlay: Boolean = true,
+    val powerCurve: PowerCalibrationCurve? = null,
 )

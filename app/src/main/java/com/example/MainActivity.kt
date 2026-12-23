@@ -16,8 +16,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.overlay.PoolOverlayService
 import com.example.ui.components.SettingsBottomSheet
+import com.example.ui.screens.DiagnosticsBottomSheet
 import com.example.ui.screens.OverlayHubScreen
+import com.example.ui.screens.PowerCalibrationDialog
 import com.example.ui.theme.CueSightTheme
 import com.example.viewmodel.CueSightViewModel
 
@@ -39,7 +42,12 @@ fun CueSightApp(
 ) {
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val modelImportMessage by viewModel.modelImportMessage.collectAsStateWithLifecycle()
+    val gateChecklist by PoolOverlayService.gateChecklist.collectAsStateWithLifecycle()
+    val latestResult by PoolOverlayService.latestResult.collectAsStateWithLifecycle()
+
     var showSettings by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var showPowerCalibration by remember { mutableStateOf(false) }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -48,6 +56,8 @@ fun CueSightApp(
         OverlayHubScreen(
             viewModel = viewModel,
             onOpenSettings = { showSettings = true },
+            onOpenDiagnostics = { showDiagnostics = true },
+            onOpenPowerCalibration = { showPowerCalibration = true },
             modifier = Modifier.padding(innerPadding),
         )
     }
@@ -56,6 +66,21 @@ fun CueSightApp(
         SettingsBottomSheet(
             preferences = prefs,
             onDismiss = { showSettings = false },
+            onApplyPreset = { viewModel.applyPreset(it) },
+            onResetToRecommended = { viewModel.resetToRecommended() },
+            onOpenPowerCalibration = {
+                showSettings = false
+                showPowerCalibration = true
+            },
+            onOpenDiagnostics = {
+                showSettings = false
+                showDiagnostics = true
+            },
+            onRerunSetupWizard = {
+                showSettings = false
+                viewModel.setSetupCompleted(false)
+            },
+            onToggleShowGateChecklistOverlay = { viewModel.setShowGateChecklistOverlay(it) },
             onSelectFeltPreset = { viewModel.setFeltPreset(it) },
             onSensitivityChange = { viewModel.setDetectionSensitivity(it) },
             onToggleExtendedLines = { viewModel.setExtendedLines(it) },
@@ -90,6 +115,22 @@ fun CueSightApp(
             onToggleTrickShotMode = { viewModel.setTrickShotMode(it) },
             onToggleRapidRunOutMode = { viewModel.setRapidRunOutMode(it) },
             onMinAutoShootProbChange = { viewModel.setMinAutoShootProbPercent(it) },
+        )
+    }
+
+    if (showDiagnostics) {
+        DiagnosticsBottomSheet(
+            checklist = gateChecklist,
+            latestResult = latestResult,
+            onDismiss = { showDiagnostics = false },
+        )
+    }
+
+    if (showPowerCalibration) {
+        PowerCalibrationDialog(
+            currentCurve = prefs.powerCurve,
+            onSaveCurve = { viewModel.savePowerCurve(it) },
+            onDismiss = { showPowerCalibration = false },
         )
     }
 }

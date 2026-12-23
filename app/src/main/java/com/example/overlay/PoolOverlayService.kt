@@ -49,6 +49,7 @@ import com.example.model.GameCalibration
 import com.example.model.NormalizedRect
 import com.example.model.OverlayRenderMode
 import com.example.model.PoolBall
+import com.example.model.ShotGateChecklist
 import com.example.model.ShotSolution
 import com.example.model.ShotType
 import com.example.model.TableCorners
@@ -61,6 +62,7 @@ import com.example.physics.CameraFeedbackController
 import com.example.physics.TrajectorySolver
 import com.example.physics.TurnStateTracker
 import com.example.touch.TouchInjector
+import com.example.vision.BallRadiusEstimator
 import com.example.vision.BallTracker
 import com.example.vision.GlobalMotionEstimator
 import com.example.vision.LatestMailbox
@@ -187,7 +189,13 @@ class PoolOverlayService : Service() {
     private var aimButtonView: TextView? = null
     private var shootButtonView: TextView? = null
     private var statusBannerView: TextView? = null
+    private var gateChecklistView: TextView? = null
+    private var gateToggleButtonView: TextView? = null
 
+    private val captureController = OverlayCaptureController()
+    private val aimController = OverlayAimController()
+    private val fireController = OverlayFireController()
+    private val radiusEstimator = BallRadiusEstimator()
     private val ballTracker = BallTracker()
     private val turnTracker = TurnStateTracker()
 
@@ -735,13 +743,21 @@ class PoolOverlayService : Service() {
         }
         shootButtonView = shootBtn
 
-        val collapseBtn = createPillButton("▾", Color.argb(165, 25, 38, 34), Color.argb(220, 255, 255, 255)) {
+        val gatesBtn = createPillButton("Gates", Color.argb(200, 28, 44, 40), Color.rgb(188, 240, 232)) {
+            val nextShow = !currentPrefs.showGateChecklistOverlay
+            currentPrefs = currentPrefs.copy(showGateChecklistOverlay = nextShow)
+            serviceScope.launch { settingsRepo.setShowGateChecklistOverlay(nextShow) }
+            updateGateChecklistHud(_gateChecklist.value)
+        }
+        gateToggleButtonView = gatesBtn
+
+        val collapseBtn = createPillButton("Hide", Color.argb(180, 25, 38, 34), Color.rgb(235, 245, 242)) {
             if (editMode == OverlayEditMode.NONE) {
                 toggleCollapsePill(true)
             }
         }
 
-        val closeBtn = createPillButton("✕", Color.argb(190, 74, 24, 26), Color.rgb(255, 165, 165)) {
+        val closeBtn = createPillButton("Stop", Color.argb(220, 122, 32, 36), Color.rgb(255, 214, 214)) {
             stopSelf()
         }
 
@@ -763,6 +779,8 @@ class PoolOverlayService : Service() {
         expandedRow.addView(spacerView())
         expandedRow.addView(shootBtn)
         expandedRow.addView(spacerView())
+        expandedRow.addView(gatesBtn)
+        expandedRow.addView(spacerView())
         expandedRow.addView(collapseBtn)
         expandedRow.addView(spacerView())
         expandedRow.addView(closeBtn)
@@ -776,16 +794,16 @@ class PoolOverlayService : Service() {
 
         val banner = TextView(this).apply {
             text = _statusMessage.value
-            textSize = 10f
+            textSize = 11f
             typeface = android.graphics.Typeface.MONOSPACE
-            maxLines = 1
+            maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setTextColor(Color.rgb(220, 248, 242))
-            setPadding(dp(9f), dp(2.5f), dp(9f), dp(2.5f))
+            setTextColor(Color.rgb(232, 248, 244))
+            setPadding(dp(10f), dp(3.5f), dp(10f), dp(3.5f))
             background = GradientDrawable().apply {
-                setColor(Color.argb(200, 10, 18, 16))
+                setColor(Color.argb(225, 10, 18, 16))
                 cornerRadius = dp(10f).toFloat()
-                setStroke(dp(0.8f), Color.argb(80, 111, 255, 233))
+                setStroke(dp(1f), Color.argb(110, 111, 255, 233))
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -796,9 +814,32 @@ class PoolOverlayService : Service() {
         }
         statusBannerView = banner
 
+        val gatesView = TextView(this).apply {
+            text = ""
+            textSize = 9.5f
+            typeface = android.graphics.Typeface.MONOSPACE
+            maxLines = 2
+            setTextColor(Color.rgb(220, 242, 236))
+            setPadding(dp(9f), dp(3f), dp(9f), dp(3f))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(220, 10, 16, 20))
+                cornerRadius = dp(8f).toFloat()
+                setStroke(dp(0.8f), Color.argb(95, 255, 255, 255))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(2.5f)
+            }
+        }
+        gateChecklistView = gatesView
+
         outer.addView(root)
         outer.addView(banner)
+        outer.addView(gatesView)
         updateStatusBanner(_statusMessage.value)
+        updateGateChecklistHud(_gateChecklist.value)
         return outer
     }
 
@@ -806,6 +847,50 @@ class PoolOverlayService : Service() {
         AutoShootMode.CUE_PULLBACK -> "PULL"
         AutoShootMode.POWER_BAR_LEFT -> "BAR-L"
         AutoShootMode.POWER_BAR_RIGHT -> "BAR-R"
+    }
+
+    private fun updateGateChecklistHud(checklist: ShotGateChecklist) {
+        val view = gateChecklistView ?: return
+        val toggle = gateToggleButtonView
+        val show = currentPrefs.showGateChecklistOverlay && !isPillCollapsed && !currentPrefs.streamerMode
+        toggle?.let { btn ->
+            val bg = btn.background as? GradientDrawable
+            if (currentPrefs.showGateChecklistOverlay) {
+                btn.setTextColor(Color.rgb(6, 22, 17))
+                bg?.setColor(Color.rgb(28, 232, 181))
+            } else {
+                btn.setTextColor(Color.rgb(204, 224, 218))
+                bg?.setColor(Color.argb(200, 28, 44, 40))
+            }
+        }
+        if (!show) {
+            view.visibility = View.GONE
+            return
+        }
+        val sb = android.text.SpannableStringBuilder()
+        fun appendGate(label: String, ok: Boolean) {
+            val start = sb.length
+            sb.append(if (ok) "●$label " else "✕$label ")
+            val col = if (ok) Color.rgb(61, 220, 132) else Color.rgb(255, 102, 102)
+            sb.setSpan(
+                android.text.style.ForegroundColorSpan(col),
+                start,
+                sb.length,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        appendGate("Turn", checklist.turnOk)
+        appendGate("Stop", checklist.ballsStopped)
+        appendGate("Tbl", checklist.tableLocked)
+        appendGate("Cue", checklist.cueFound)
+        appendGate("Shot", checklist.shotFound)
+        sb.append('\n')
+        appendGate("Odds", checklist.probabilityOk)
+        appendGate("Line", checklist.aimLineSeen)
+        appendGate("Aim", checklist.aimVerified)
+        appendGate("A11y", checklist.accessibilityOn)
+        view.text = sb
+        view.visibility = View.VISIBLE
     }
 
     private fun updateStatusBanner(msg: String) {
@@ -817,12 +902,13 @@ class PoolOverlayService : Service() {
         banner.text = msg
         val lower = msg.lowercase()
         val color = when {
-            lower.contains("abort") || lower.contains("off by") || lower.contains("not ") ||
-                lower.contains("denied") || lower.contains("failed") || lower.contains("missed") ||
-                lower.contains("no aim") || lower.contains("no cue") || lower.contains("no shot") -> Color.rgb(255, 196, 102)
-            lower.contains("firing") || lower.contains("sim ✓") || lower.contains("auto-fire on") -> Color.rgb(111, 255, 233)
-            lower.contains("opp") || lower.contains("paused") || lower.contains("wait") || lower.contains("settl") -> Color.rgb(255, 214, 112)
-            else -> Color.rgb(214, 240, 234)
+            lower.contains("invalid") || lower.contains("abort") || lower.contains("off by") ||
+                lower.contains("not shooting") || lower.contains("denied") || lower.contains("failed") ||
+                lower.contains("no aim") || lower.contains("no cue") || lower.contains("no shot") -> Color.rgb(255, 184, 92)
+            lower.contains("firing") || lower.contains("sim ✓") || lower.contains("ready") -> Color.rgb(111, 255, 233)
+            lower.contains("opp") || lower.contains("paused") || lower.contains("wait") ||
+                lower.contains("uncertain") || lower.contains("ratio") -> Color.rgb(255, 214, 112)
+            else -> Color.rgb(232, 248, 244)
         }
         banner.setTextColor(color)
         banner.visibility = View.VISIBLE
@@ -1113,6 +1199,7 @@ class PoolOverlayService : Service() {
                             screenHeightPx = screenHeight,
                             geometry = workingLatest.geometry,
                             pillAvoidRectNorm = computeNormalizedPillRect(),
+                            corners = workingLatest.tableCorners,
                         )
                         if (movePlan != null) {
                             _statusMessage.value = "Placing cue ball (Ball-in-Hand)..."
@@ -1228,6 +1315,7 @@ class PoolOverlayService : Service() {
                     powerBarTopYNorm = prefs.powerBarTopYNorm,
                     powerBarBottomYNorm = prefs.powerBarBottomYNorm,
                     explicitSolution = chosenSolution,
+                    powerCurve = prefs.powerCurve,
                 ) ?: run {
                     _statusMessage.value = "No ghost-to-pocket shot found"
                     if (!triggeredByAutoFire) showUserToast("No clear ghost-to-pocket shot found")
@@ -1238,6 +1326,14 @@ class PoolOverlayService : Service() {
                 val ty = plan.alignEndY ?: plan.alignStartY
                 var activePlan: ShotGesturePlan = plan
                 var workingFrame = latest
+                fireController.clearAbortForNewAttempt()
+                aimController.resetConvergence()
+                val tableGainKey = aimController.buildTableProfileKey(
+                    corners = workingFrame.tableCorners ?: prefs.manualTableCorners.takeIf { prefs.hasSavedCalibration },
+                    screenWidthPx = screenWidth,
+                    screenHeightPx = screenHeight,
+                    geometry = workingFrame.geometry,
+                )
 
                 if (tx != null && ty != null) {
                     _statusMessage.value = "Aiming Ghost: ${activePlan.shotLabel}"
@@ -1260,6 +1356,7 @@ class PoolOverlayService : Service() {
                             screenWidthPx = screenWidth,
                             screenHeightPx = screenHeight,
                             geometry = workingFrame.geometry,
+                            corners = workingFrame.tableCorners,
                         )
                         val freshCuePx = ShotGesturePlanner.tableToScreenPoint(
                             freshCueStart,
@@ -1267,6 +1364,7 @@ class PoolOverlayService : Service() {
                             screenWidth,
                             screenHeight,
                             workingFrame.geometry,
+                            corners = workingFrame.tableCorners,
                         )
                         val initialDelta = TrajectorySolver.normalizeAngle(activePlan.targetScreenAngleRad - curScreenAngle)
                         val isFineInit = abs(initialDelta) <= 0.16f
@@ -1333,10 +1431,10 @@ class PoolOverlayService : Service() {
                         }
                     }
 
-                    // Multi-pass closed-loop PID + adaptive secant-ratio convergence (up to 6 crisp passes)
+                    // Multi-pass closed-loop correction (up to 4 iterations, stops early if error stops improving)
                     feedbackController.reset()
                     var prevIterMs = System.currentTimeMillis()
-                    val maxPasses = if (prefs.rapidRunOutMode) 6 else 5
+                    val maxPasses = OverlayAimController.MAX_CORRECTION_ITERATIONS
 
                     for (iter in 0 until maxPasses) {
                         if (isBallsMoving) break
@@ -1349,6 +1447,7 @@ class PoolOverlayService : Service() {
                             screenWidthPx = screenWidth,
                             screenHeightPx = screenHeight,
                             geometry = workingFrame.geometry,
+                            corners = workingFrame.tableCorners,
                         )
 
                         // Learn exact game touch sensitivity ratio immediately from the previous arc move
@@ -1381,6 +1480,7 @@ class PoolOverlayService : Service() {
                             screenWidthPx = screenWidth,
                             screenHeightPx = screenHeight,
                             geometry = workingFrame.geometry,
+                            corners = workingFrame.tableCorners,
                         )
 
                         val nowIterMs = System.currentTimeMillis()
@@ -1397,13 +1497,13 @@ class PoolOverlayService : Service() {
                         )
                         publishTelemetry(step.commandDeltaRad, step.errorDeg, sessionGainRatio, step.isLocked)
 
-                        // Persist learned gain & delay as first guess for next run once confident
+                        // Persist learned gain & delay keyed by table size + orientation (drift clamped inside repo)
                         if (step.responseConfidence >= 0.45f && nowIterMs - lastSavedGainMs >= 4000L) {
                             lastSavedGainMs = nowIterMs
                             val learnedG = sessionGainRatio
                             val learnedD = step.learnedDelayMs
                             serviceScope.launch {
-                                settingsRepo.saveLearnedCameraResponse(learnedG, learnedD)
+                                settingsRepo.saveLearnedCameraResponse(learnedG, learnedD, tableGainKey)
                             }
                         }
 
@@ -1412,9 +1512,9 @@ class PoolOverlayService : Service() {
                             break
                         }
                         if (step.isLocked || step.oneCorrectionDone) break
-                        // Fast dead-on lock exit when angle error is sub-degree and line verified
                         val angleErrRad = abs(TrajectorySolver.normalizeAngle(targetScreenAngle - curScreenAngle))
-                        if (lineVerified && angleErrRad <= 0.012f) break
+                        if (lineVerified && angleErrRad <= 0.015f) break
+                        if (!aimController.shouldContinueCorrection(angleErrRad, iter)) break
 
                         val freshCuePx = ShotGesturePlanner.tableToScreenPoint(
                             freshCue,
@@ -1422,6 +1522,7 @@ class PoolOverlayService : Service() {
                             screenWidth,
                             screenHeight,
                             workingFrame.geometry,
+                            corners = workingFrame.tableCorners,
                         )
                         val directDelta = TrajectorySolver.normalizeAngle(targetScreenAngle - curScreenAngle)
                         val useDelta: Float
@@ -1472,7 +1573,10 @@ class PoolOverlayService : Service() {
                 if (shootAfterAlign) {
                     // Only shoot when balls are still stopped & line (when tracked) passes Cue -> Ghost/Rail -> Pocket
                     if (isBallsMoving) {
-                        _statusMessage.value = "Balls moved — aborted shot"
+                        val reason = "Waiting: balls moved — aborted shot"
+                        val gates = fireController.evaluateGates(workingFrame, prefs, true, true, false)
+                        _gateChecklist.value = fireController.recordAbort(reason, gates, targetLabel = chosenSolution.targetBall.label)
+                        _statusMessage.value = reason
                         return@launch
                     }
                     // Ensure we evaluate a fresh post-aim frame with tracked cue line before committing pullback
@@ -1488,9 +1592,12 @@ class PoolOverlayService : Service() {
                     val verifyAngle = workingFrame.detectedAimAngleRad
                     if (verifyAngle == null) {
                         if (prefs.matchPreExistingLine) {
-                            _statusMessage.value = "No aim line — check Recal"
+                            val reason = "Not shooting: game aim line not seen"
+                            val gates = fireController.evaluateGates(workingFrame, prefs, isBallsMoving, true, false)
+                            _gateChecklist.value = fireController.recordAbort(reason, gates, targetLabel = chosenSolution.targetBall.label)
+                            _statusMessage.value = reason
                             if (!triggeredByAutoFire) {
-                                showUserToast("Can't see game aim line — tap Recal or turn off Extend Line in Settings")
+                                showUserToast("Can't see game aim line — tap Recal or turn off Match aim line in Settings")
                             }
                             return@launch
                         }
@@ -1517,6 +1624,7 @@ class PoolOverlayService : Service() {
                                 screenWidthPx = screenWidth,
                                 screenHeightPx = screenHeight,
                                 geometry = workingFrame.geometry,
+                                corners = workingFrame.tableCorners,
                             )
                             val tgtScr = ShotGesturePlanner.tableAngleToScreenAngle(
                                 cueTable = verifyCue,
@@ -1525,6 +1633,7 @@ class PoolOverlayService : Service() {
                                 screenWidthPx = screenWidth,
                                 screenHeightPx = screenHeight,
                                 geometry = workingFrame.geometry,
+                                corners = workingFrame.tableCorners,
                             )
                             val missRad = TrajectorySolver.normalizeAngle(tgtScr - curScr)
                             if (abs(missRad) in 0.008f..0.095f) {
@@ -1534,6 +1643,7 @@ class PoolOverlayService : Service() {
                                     screenWidth,
                                     screenHeight,
                                     workingFrame.geometry,
+                                    corners = workingFrame.tableCorners,
                                 )
                                 val nudgeArc = ShotGesturePlanner.buildRotationArc(
                                     cuePx = cuePt,
@@ -1572,8 +1682,11 @@ class PoolOverlayService : Service() {
                         }
                         if (!verified) {
                             val finalAngle = workingFrame.detectedAimAngleRad ?: verifyAngle
-                            val errDeg = Math.toDegrees(abs(TrajectorySolver.normalizeAngle(activePlan.targetTableAngleRad - finalAngle)).toDouble())
-                            _statusMessage.value = "Aim off by ${"%.1f".format(errDeg)}° — aborted"
+                            val errDeg = Math.toDegrees(abs(TrajectorySolver.normalizeAngle(activePlan.targetTableAngleRad - finalAngle)).toDouble()).toFloat()
+                            val reason = "Not shooting: aim off by ${"%.1f".format(errDeg)} degrees"
+                            val gates = fireController.evaluateGates(workingFrame, prefs, isBallsMoving, true, false, errDeg)
+                            _gateChecklist.value = fireController.recordAbort(reason, gates, aimErrorDeg = errDeg, targetLabel = chosenSolution.targetBall.label)
+                            _statusMessage.value = reason
                             return@launch
                         }
                     }
@@ -1594,6 +1707,7 @@ class PoolOverlayService : Service() {
                         powerBarTopYNorm = prefs.powerBarTopYNorm,
                         powerBarBottomYNorm = prefs.powerBarBottomYNorm,
                         explicitSolution = chosenSolution,
+                        powerCurve = prefs.powerCurve,
                     )
                     if (latestCuePlan != null) {
                         activePlan = latestCuePlan
@@ -1764,9 +1878,9 @@ class PoolOverlayService : Service() {
         } else {
             val cue = res?.balls?.firstOrNull { it.kind == BallKind.CUE }?.position ?: return null
             val geom = res.geometry
-            val cuePx = ShotGesturePlanner.tableToScreenPoint(cue, bounds, screenWidth, screenHeight, geom)
+            val cuePx = ShotGesturePlanner.tableToScreenPoint(cue, bounds, screenWidth, screenHeight, geom, corners = res.tableCorners)
             val aimRad = res.detectedAimAngleRad ?: res.solutions.firstOrNull()?.recommendedAngleRad ?: 0f
-            val screenAim = ShotGesturePlanner.tableAngleToScreenAngle(cue, aimRad, bounds, screenWidth, screenHeight, geom)
+            val screenAim = ShotGesturePlanner.tableAngleToScreenAngle(cue, aimRad, bounds, screenWidth, screenHeight, geom, corners = res.tableCorners)
             Vec2(
                 ((cuePx.x - cos(screenAim) * dp(58f)) / screenWidth.coerceAtLeast(1)).coerceIn(0.05f, 0.95f),
                 ((cuePx.y - sin(screenAim) * dp(58f)) / screenHeight.coerceAtLeast(1)).coerceIn(0.08f, 0.92f),
@@ -2299,13 +2413,16 @@ class PoolOverlayService : Service() {
     ): TextView {
         return TextView(this).apply {
             text = label
-            textSize = 10f
+            textSize = 11f
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(textColor)
-            setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+            gravity = Gravity.CENTER
+            minHeight = dp(48f)
+            minWidth = dp(48f)
+            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
             background = GradientDrawable().apply {
                 setColor(bgColor)
-                cornerRadius = dp(16f).toFloat()
+                cornerRadius = dp(18f).toFloat()
             }
             setOnClickListener { onClick() }
         }
@@ -2418,6 +2535,7 @@ class PoolOverlayService : Service() {
                     !prefs.isCalibrationLocked &&
                     (now - lastDriftProbeMs >= 850L)
 
+                val activeCorners = if (hasSavedBounds) prefs.manualTableCorners else null
                 val rawResult = VisionBackendEngine.analyzeFrame(
                     bitmap = cropped,
                     feltPreset = prefs.feltPreset,
@@ -2433,6 +2551,8 @@ class PoolOverlayService : Service() {
                     previousAimAngleRad = smoothedDetectedAimRad,
                     probeTableDrift = shouldProbeDrift,
                     targetGroup = turnTracker.playerGroup,
+                    tableCorners = activeCorners,
+                    radiusEstimator = radiusEstimator,
                 )
                 // Sample 64x64 phase-correlation global motion (~30 Hz cap) with static HUD & pill masked out
                 if (now - lastMotionSampleMs >= 33L) {
@@ -2525,6 +2645,9 @@ class PoolOverlayService : Service() {
                     displayHeightPx = screenHeight,
                     ballRadius = rawResult.geometry.ballRadius,
                     detectedPockets = rawResult.geometry.detectedPockets,
+                    corners = rawResult.tableCorners ?: activeCorners,
+                    radiusMeasured = rawResult.geometry.radiusMeasured,
+                    radiusSampleCount = rawResult.geometry.radiusSampleCount,
                 )
 
                 val trackedBalls = ballTracker.update(
@@ -2640,9 +2763,20 @@ class PoolOverlayService : Service() {
                     playerGroup = turnSnap.playerGroup,
                     ballInHandState = turnSnap.ballInHand,
                     bestBallInHandPlacement = bihPlacement,
+                    cueUncertain = ballTracker.isCueUncertain,
+                    tableCorners = rawResult.tableCorners ?: activeCorners,
                 )
 
                 _latestResult.value = result
+                val a11yEnabled = CueSightAccessibilityService.isEnabledInSettings(this)
+                val liveGates = fireController.evaluateGates(
+                    frame = result,
+                    prefs = prefs,
+                    isBallsMoving = isBallsMoving,
+                    accessibilityOn = a11yEnabled,
+                    aimVerified = result.isAimLineTracked,
+                )
+                _gateChecklist.value = liveGates
                 nextFrameDeferred?.let { deferred ->
                     nextFrameDeferred = null
                     deferred.complete(result)
@@ -2660,19 +2794,22 @@ class PoolOverlayService : Service() {
                 val cooldownMs = if (prefs.rapidRunOutMode) 1500L else 2400L
                 val minProbReq = if (prefs.trickShotMode) minOf(prefs.minAutoShootProbPercent, 18) else prefs.minAutoShootProbPercent
 
-                if (prefs.autoFireWhenReady && blockedByTurn && !isAutoShootInFlight && !isBallsMoving) {
-                    _statusMessage.value = "OPP turn — tap OPP to shoot"
+                if (result.geometry.calibrationInvalid && !isAutoShootInFlight) {
+                    _statusMessage.value = "Calibration invalid — recalibrate"
+                } else if (prefs.autoFireWhenReady && blockedByTurn && !isAutoShootInFlight && !isBallsMoving) {
+                    _statusMessage.value = "Not shooting: opponent turn detected"
                 }
 
                 if (prefs.autoFireWhenReady &&
                     !blockedByTurn &&
+                    !result.geometry.calibrationInvalid &&
                     !isAutoShootInFlight &&
                     !isBallsMoving &&
                     ballsStoppedSinceMs > 0L &&
                     (now - ballsStoppedSinceMs) >= settleReqMs &&
                     (now - lastAutoFireMs) >= cooldownMs &&
                     editMode == OverlayEditMode.NONE &&
-                    CueSightAccessibilityService.isEnabledInSettings(this) &&
+                    a11yEnabled &&
                     result.isTableLocked &&
                     finalCuePos != null
                 ) {
@@ -2684,6 +2821,7 @@ class PoolOverlayService : Service() {
                         targetGroup = result.playerGroup,
                         spin = prefs.spinConfig,
                         geometry = result.geometry,
+                        powerCurve = prefs.powerCurve,
                     )
                     val unretriedIdx = pickUnretriedSolutionIndex(result, clampedIdx)
                     val bestSol = autoBest ?: unretriedIdx?.let { result.solutions.getOrNull(it) }
@@ -2697,18 +2835,19 @@ class PoolOverlayService : Service() {
                             }
                         }
                         bestSol != null && bestSol.simCueScratched -> {
-                            _statusMessage.value = "Auto Shot: skipping scratch shot"
+                            _statusMessage.value = "Not shooting: shot would scratch"
                         }
                         bestSol != null && bestSol.potProbabilityPercent < minProbReq -> {
-                            _statusMessage.value = "Auto Shot waiting: odds ${bestSol.potProbabilityPercent}% < $minProbReq%"
+                            _statusMessage.value = "Not shooting: shot odds ${bestSol.potProbabilityPercent}% < $minProbReq%"
                         }
                         bestSol == null -> {
-                            _statusMessage.value = "Auto Shot: no clean shot found"
+                            _statusMessage.value = "Not shooting: no clean shot found"
                         }
                     }
                 }
 
                 mainHandler.post {
+                    updateGateChecklistHud(liveGates)
                     if (editMode == OverlayEditMode.NONE) {
                         updateLockButtonStyle()
                         if (currentPrefs.overlayRenderMode == OverlayRenderMode.IMGUI_TEXTURE_VIEW) {
@@ -2922,6 +3061,7 @@ class PoolOverlayService : Service() {
         _isRunning.value = false
         _isLocked.value = false
         stopCaptureResources()
+        captureController.release()
         TouchInjector.stopHelper()
         floatingPillView?.let { runCatching { windowManager.removeView(it) } }
         imguiOverlayView?.let { runCatching { windowManager.removeView(it) } }
@@ -2966,5 +3106,8 @@ class PoolOverlayService : Service() {
 
         private val _feedbackTelemetry = MutableStateFlow(CameraFeedbackTelemetry())
         val feedbackTelemetry: StateFlow<CameraFeedbackTelemetry> = _feedbackTelemetry.asStateFlow()
+
+        private val _gateChecklist = MutableStateFlow(ShotGateChecklist())
+        val gateChecklist: StateFlow<ShotGateChecklist> = _gateChecklist.asStateFlow()
     }
 }

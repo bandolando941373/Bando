@@ -16,7 +16,10 @@ import com.example.model.FeltPreset
 import com.example.model.FollowMode
 import com.example.model.GameCalibration
 import com.example.model.NormalizedRect
+import com.example.model.OperatingMode
 import com.example.model.OverlayRenderMode
+import com.example.model.PowerCalibrationCurve
+import com.example.model.SettingsPreset
 import com.example.model.SpinConfig
 import com.example.model.TableCorners
 import com.example.model.TouchBackend
@@ -353,12 +356,62 @@ class SettingsRepository(private val context: Context) {
         cal.copy(aimLockPreset = preset)
     }
 
-    suspend fun saveLearnedCameraResponse(gain: Float, delayMs: Float) = updateActiveProfile { cal ->
+    suspend fun saveLearnedCameraResponse(
+        gain: Float,
+        delayMs: Float,
+        tableKey: String = "",
+    ) = updateActiveProfile { cal ->
+        val sameKey = tableKey.isBlank() || cal.aimGainTableKey.isBlank() || cal.aimGainTableKey == tableKey
+        val clampedGain = if (sameKey) {
+            val prev = cal.learnedGainGuess.coerceIn(0.25f, 4.0f)
+            val maxStep = prev * 0.15f
+            gain.coerceIn(prev - maxStep, prev + maxStep).coerceIn(0.08f, 10.0f)
+        } else {
+            gain.coerceIn(0.08f, 10.0f)
+        }
+        val clampedDelay = if (sameKey) {
+            val prevD = cal.learnedDelayMsGuess.coerceIn(0f, 192f)
+            delayMs.coerceIn(prevD - 18f, prevD + 18f).coerceIn(0f, 192f)
+        } else {
+            delayMs.coerceIn(0f, 192f)
+        }
         cal.copy(
-            learnedGainGuess = gain.coerceIn(0.08f, 10.0f),
-            learnedDelayMsGuess = delayMs.coerceIn(0f, 192.0f),
+            learnedGainGuess = clampedGain,
+            learnedDelayMsGuess = clampedDelay,
+            aimGainTableKey = tableKey.ifBlank { cal.aimGainTableKey },
         )
     }
+
+    suspend fun savePowerCurve(curve: PowerCalibrationCurve?) = updateActiveProfile { cal ->
+        cal.copy(powerCurve = curve)
+    }
+
+    suspend fun setSetupCompleted(completed: Boolean) = updateActiveProfile { cal ->
+        cal.copy(setupCompleted = completed)
+    }
+
+    suspend fun setOperatingMode(mode: OperatingMode) = updateActiveProfile { cal ->
+        cal.copy(
+            operatingMode = mode,
+            autoFireWhenReady = mode == OperatingMode.AUTO_SHOT,
+        )
+    }
+
+    suspend fun setShowGateChecklistOverlay(enabled: Boolean) = updateActiveProfile { cal ->
+        cal.copy(showGateChecklistOverlay = enabled)
+    }
+
+    suspend fun applyPreset(preset: SettingsPreset) = updateActiveProfile { cal ->
+        cal.copy(
+            respectTurnDetection = preset.respectTurnDetection,
+            matchPreExistingLine = preset.matchPreExistingLine,
+            minAutoShootProbPercent = preset.minAutoShootProbPercent,
+            autoAlignBeforeShoot = preset.autoAlignBeforeShoot,
+            rapidRunOutMode = preset.rapidRunOutMode,
+        )
+    }
+
+    suspend fun resetToRecommended() = applyPreset(SettingsPreset.RECOMMENDED)
 
     suspend fun setTrickShotMode(enabled: Boolean) = updateActiveProfile { cal ->
         cal.copy(trickShotMode = enabled)
@@ -369,7 +422,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setMinAutoShootProbPercent(percent: Int) = updateActiveProfile { cal ->
-        cal.copy(minAutoShootProbPercent = percent.coerceIn(12, 85))
+        cal.copy(minAutoShootProbPercent = percent.coerceIn(5, 85))
     }
 
     private suspend fun updateActiveProfile(
@@ -455,7 +508,7 @@ class SettingsRepository(private val context: Context) {
             cushionShots = prefs[Keys.CUSHION_SHOTS] ?: true,
             comboShots = prefs[Keys.COMBO_SHOTS] ?: true,
             showDeflectionPath = prefs[Keys.SHOW_DEFLECTION] ?: true,
-            matchPreExistingLine = prefs[Keys.MATCH_PRE_EXISTING_LINE] ?: true,
+            matchPreExistingLine = prefs[Keys.MATCH_PRE_EXISTING_LINE] ?: false,
             spinConfig = SpinConfig(
                 verticalSpin = (prefs[Keys.VERTICAL_SPIN] ?: 0f).coerceIn(-1f, 1f),
                 sideEnglish = (prefs[Keys.SIDE_ENGLISH] ?: 0f).coerceIn(-1f, 1f),
@@ -549,9 +602,14 @@ class SettingsRepository(private val context: Context) {
             aimLockPreset = aimLockPreset,
             learnedGainGuess = learnedGainGuess,
             learnedDelayMsGuess = learnedDelayMsGuess,
+            aimGainTableKey = aimGainTableKey,
             trickShotMode = trickShotMode,
             rapidRunOutMode = rapidRunOutMode,
             minAutoShootProbPercent = minAutoShootProbPercent,
+            setupCompleted = setupCompleted,
+            operatingMode = operatingMode,
+            showGateChecklistOverlay = showGateChecklistOverlay,
+            powerCurve = powerCurve,
         )
     }
 
